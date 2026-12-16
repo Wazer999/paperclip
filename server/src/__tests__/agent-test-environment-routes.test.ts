@@ -690,6 +690,19 @@ describe("agent test-environment route", () => {
     expect(mockReleaseRunLease).toHaveBeenCalledOnce();
   });
 
+  it.each([null, "33333333-3333-4333-8333-333333333333"])(
+    "refuses a Pi probe when forced Kubernetes is unavailable despite selection %s",
+    async environmentId => {
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "kubernetes" });
+      const app = await createApp();
+      const response = await request(app).post("/api/companies/company-1/adapters/pi_local/test-environment")
+        .send({ environmentId, adapterConfig: {} });
+      expect(response.status).toBe(422);
+      expect(response.body.details.code).toBe("kubernetes_environment_unavailable");
+      expect(mockPrepareManagedAiRuntime).not.toHaveBeenCalled();
+    },
+  );
+
   it("refuses a Copilot test before credentials when forced Kubernetes is unavailable", async () => {
     mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "kubernetes" });
     const app = await createApp();
