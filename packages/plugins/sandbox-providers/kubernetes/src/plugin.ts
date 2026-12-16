@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { resolveStorage } from "./self-hosted.js";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
   PluginEnvironmentAcquireLeaseParams,
@@ -336,7 +337,23 @@ const plugin = definePlugin({
     // exist before we try to create the Job.
     const adapterDefaults = getAdapterDefaults(effectiveAdapterType, config.adapters);
 
-    await ensureTenant(clients, {
+    const storage = config.selfHosted && resolveStorage(config.selfHosted, params.agentId);
+    const scopedNetworkEgress = parseScopedNetworkEgressGrant(params.executionWorkspaceSettings);
+    if (storage) {
+      if (scopedNetworkEgress.allowCidrs.length || scopedNetworkEgress.allowFqdns.length) {
+        throw new Error("Self-hosted egress is granted by the cluster administrator only");
+      }
+      const ns = await clients.core.readNamespace({ name: namespace });
+      if (ns.metadata?.labels?.["paperclip.io/company-id"] !== params.companyId ||
+          ns.metadata.labels["paperclip.io/runtime"] !== "userns") {
+        throw new Error("Missing self-hosted namespace for this company");
+      }
+      await clients.networking.readNamespacedNetworkPolicy({ namespace, name: "deny-all" });
+      await clients.custom.getNamespacedCustomObject({
+        group: "cilium.io", version: "v2", plural: "ciliumnetworkpolicies",
+        namespace, name: "pc-" + params.agentId,
+      });
+    } else await ensureTenant(clients, {
       namespace,
       companyId: params.companyId,
       paperclipServerNamespace: PAPERCLIP_SERVER_NAMESPACE,
@@ -350,16 +367,14 @@ const plugin = definePlugin({
     const jobName = `pc-${newRunUlidDns()}`;
     const secretName = `${jobName}-env`;
 
-    // TODO: use params.runId as stand-in for agentId in labels; future
-    // versions will have a dedicated agentId on AcquireLeaseParams.
     const labels = paperclipLabels({
       runId: params.runId,
-      agentId: params.runId,
+      agentId: params.agentId ?? params.runId,
       companyId: params.companyId,
       adapterType: effectiveAdapterType,
     });
 
-    const image = resolveImage(
+    const image = config.selfHosted?.image ?? resolveImage(
       { imageOverride: null },
       adapterDefaults,
       { imageAllowList: config.imageAllowList, imageRegistry: config.imageRegistry },
@@ -373,6 +388,7 @@ const plugin = definePlugin({
       ? buildSandboxCrManifest({
           namespace,
           sandboxName: jobName,
+          storage,
           adapterType: effectiveAdapterType,
           image,
           envSecretName: secretName,
@@ -398,7 +414,6 @@ const plugin = definePlugin({
         });
 
     const { uid: ownerUid } = await orchestrator.claim(clients, namespace, manifest);
-    const scopedNetworkEgress = parseScopedNetworkEgressGrant(params.executionWorkspaceSettings);
     const scopedNetworkPolicyName = await createScopedNetworkEgressPolicyOrReleaseWorkload(
       {
         clients,
@@ -421,7 +436,8 @@ const plugin = definePlugin({
 
     // defaultEnv (non-secret base, e.g. the inference base URL) is layered first;
     // the process-env secrets named by envKeys override it.
-    const adapterEnv = buildAdapterEnv(adapterDefaults);
+    // Never inherit the control plane's provider credentials in personal pods.
+    const adapterEnv: Record<string, string> = storage ? {} : buildAdapterEnv(adapterDefaults);
     adapterEnv.PAPERCLIP_NETWORK_EGRESS_POLICY = "kubernetes-default-deny";
     adapterEnv.PAPERCLIP_NETWORK_EGRESS_GRANT_PATH = NETWORK_EGRESS_GRANT_PATH;
     adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_FQDNS = scopedNetworkEgress.allowFqdns.join(",");

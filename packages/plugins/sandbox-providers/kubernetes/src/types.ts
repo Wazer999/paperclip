@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { selfHostedSchema } from "./self-hosted.js";
 import { adapterRegistrySchema } from "./adapter-registry.js";
 import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
 
@@ -6,6 +7,7 @@ const cidrRegex = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
 
 export const kubernetesProviderConfigSchema = z
   .object({
+    selfHosted: selfHostedSchema.optional(),
     inCluster: z.boolean().default(false),
     kubeconfig: z.string().optional(),
 
@@ -23,7 +25,7 @@ export const kubernetesProviderConfigSchema = z
     defaultResources: z
       .object({
         requests: z.object({ cpu: z.string(), memory: z.string() }).partial().optional(),
-        limits: z.object({ cpu: z.string(), memory: z.string() }).partial().optional(),
+        limits: z.object({ cpu: z.string(), memory: z.string(), "ephemeral-storage": z.string() }).partial().optional(),
       })
       .optional(),
 
@@ -67,6 +69,10 @@ export const kubernetesProviderConfigSchema = z
      */
     backend: z.enum(["sandbox-cr", "job"]).default("sandbox-cr"),
   })
+  .refine((cfg) => !cfg.selfHosted || (
+    cfg.backend === "sandbox-cr" && cfg.egressMode === "cilium" && !cfg.companySlug &&
+    cfg.namespacePrefix === "paperclip-" && !cfg.egressAllowCidrs.length && !cfg.egressAllowFqdns.length
+  ), "Self-hosted agents require sandbox-cr, Cilium and per-company provisioning")
   .refine(
     (cfg) => cfg.inCluster || cfg.kubeconfig,
     {

@@ -26,6 +26,13 @@ const manifest: PaperclipPluginManifestV1 = {
       configSchema: {
         type: "object",
         properties: {
+          selfHosted: {
+            type: "object",
+            description: "Pre-provisioned user namespace runtime with an image and agent access map.",
+            properties: { image: { type: "string" }, agents: { type: "object" } },
+            required: ["image", "agents"],
+          },
+          defaultResources: { type: "object" },
           inCluster: {
             type: "boolean",
             description:

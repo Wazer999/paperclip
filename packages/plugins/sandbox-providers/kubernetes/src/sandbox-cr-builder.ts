@@ -17,6 +17,7 @@
  */
 
 export interface BuildSandboxCrManifestInput {
+  storage?: ReturnType<typeof import("./self-hosted.js").resolveStorage>;
   namespace: string;
   sandboxName: string;
   adapterType: string;
@@ -55,6 +56,7 @@ export function buildSandboxCrManifest(
           labels: podLabels,
         },
         spec: {
+          ...(input.storage ? { hostUsers: false, enableServiceLinks: false } : {}),
           serviceAccountName: input.serviceAccountName,
           // Agent containers call back to paperclip-server via HTTPS egress;
           // they never call the Kubernetes API, so mounting an SA token is
@@ -106,21 +108,27 @@ export function buildSandboxCrManifest(
                 runAsNonRoot: true,
                 runAsUser: 1000,
                 runAsGroup: 1000,
-                readOnlyRootFilesystem: true,
-                allowPrivilegeEscalation: false,
-                capabilities: { drop: ["ALL"] },
+                readOnlyRootFilesystem: !input.storage,
+                allowPrivilegeEscalation: !!input.storage,
+                capabilities: input.storage
+                  ? { drop: ["ALL"], add: ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SYS_CHROOT", "SETFCAP"] }
+                  : { drop: ["ALL"] },
               },
               resources: {
                 requests: input.resources.requests ?? {
                   cpu: "250m",
                   memory: "512Mi",
                 },
-                limits: input.resources.limits ?? {
+                limits: input.storage ? {
+                  cpu: "1", memory: "1Gi", "ephemeral-storage": "1Gi", ...input.resources.limits,
+                } : input.resources.limits ?? {
                   cpu: "2",
                   memory: "4Gi",
                 },
               },
-              volumeMounts: [
+              volumeMounts: input.storage ? [
+                ...input.storage.mounts, { name: "tmp", mountPath: "/tmp" },
+              ] : [
                 { name: "workspace", mountPath: "/workspace" },
                 { name: "home", mountPath: "/home/paperclip" },
                 { name: "cache", mountPath: "/home/paperclip/.cache" },
@@ -128,7 +136,9 @@ export function buildSandboxCrManifest(
               ],
             },
           ],
-          volumes: [
+          volumes: input.storage ? [
+            ...input.storage.volumes, { name: "tmp", emptyDir: {} },
+          ] : [
             { name: "workspace", emptyDir: { sizeLimit: "8Gi" } },
             { name: "home", emptyDir: { sizeLimit: "1Gi" } },
             { name: "cache", emptyDir: { sizeLimit: "1Gi" } },
