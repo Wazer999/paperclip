@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { resolveStorage } from "./self-hosted.js";
+import { provisionSelfHostedStorage, resolveStorage } from "./self-hosted.js";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
   PluginEnvironmentAcquireLeaseParams,
@@ -340,22 +340,21 @@ const plugin = definePlugin({
 
     // Ensure the tenant and network policies before creating the workload.
 
-    const storage = config.selfHosted && resolveStorage(config.selfHosted, params.agentId);
+    const storage = config.selfHosted && resolveStorage(config.selfHosted, params.agentId, params.executionWorkspaceId);
     const scopedNetworkEgress = parseScopedNetworkEgressGrant(params.executionWorkspaceSettings);
+    const requestedDeadline = params.requestedExpiresAt == null
+      ? Infinity : Date.parse(params.requestedExpiresAt);
+    const deadline = Math.min(requestedDeadline, Date.now() + config.podActivityDeadlineSec * 1000);
+    if (storage && (!Number.isFinite(deadline) || deadline <= Date.now())) {
+      throw new Error("Self-hosted sandbox deadline must be valid and in the future");
+    }
     if (storage) {
       if (scopedNetworkEgress.allowCidrs.length || scopedNetworkEgress.allowFqdns.length) {
         throw new Error("Self-hosted egress is granted by the cluster administrator only");
       }
-      const ns = await clients.core.readNamespace({ name: namespace });
-      if (ns.metadata?.labels?.["paperclip.io/company-id"] !== params.companyId ||
-          ns.metadata.labels["paperclip.io/runtime"] !== "userns") {
-        throw new Error("Missing self-hosted namespace for this company");
-      }
-      await clients.networking.readNamespacedNetworkPolicy({ namespace, name: "deny-all" });
-      await clients.custom.getNamespacedCustomObject({
-        group: "cilium.io", version: "v2", plural: "ciliumnetworkpolicies",
-        namespace, name: "pc-" + params.agentId,
-      });
+      await provisionSelfHostedStorage(clients, namespace, params.companyId, storage, Math.min(
+        Date.now() + 60_000, deadline,
+      ));
     } else await ensureTenant(clients, {
       namespace,
       companyId: params.companyId,
@@ -367,12 +366,6 @@ const plugin = definePlugin({
       resourceQuota: DEFAULT_RESOURCE_QUOTA,
     });
 
-    const requestedDeadline = params.requestedExpiresAt == null
-      ? Infinity : Date.parse(params.requestedExpiresAt);
-    const deadline = Math.min(requestedDeadline, Date.now() + config.podActivityDeadlineSec * 1000);
-    if (storage && (!Number.isFinite(deadline) || deadline <= Date.now())) {
-      throw new Error("Self-hosted sandbox deadline must be valid and in the future");
-    }
     const shutdownTime = storage ? new Date(deadline).toISOString() : undefined;
     const jobName = `pc-${newRunUlidDns()}`;
     const secretName = `${jobName}-env`;

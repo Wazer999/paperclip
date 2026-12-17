@@ -1,21 +1,18 @@
 import plugin from "./plugin.js";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-const [companyId, primary, team, peer] = process.argv.slice(2);
+const [companyId, primary, workspace, peer] = process.argv.slice(2);
 const config = {
   kubeconfig: readFileSync("paperclip-" + companyId + ".config", "utf8"),
   egressMode: "cilium",
-  selfHosted: { image: "localhost/pc-agent:1", agents: {
-    [primary]: { team, company: true },
-    ...(peer ? { [peer]: { team, company: true } } : {}),
-  } },
+  selfHosted: JSON.parse(readFileSync("profile.json", "utf8")).selfHosted,
 };
 const driver = plugin.definition;
 const marker = randomUUID();
 for (const stage of peer ? ["write", "peer", "read"] : ["write", "read"]) {
   const agentId = stage === "peer" ? peer : primary;
   const fresh = stage === "write";
-  const params = { companyId, agentId, config, runId: randomUUID() };
+  const params = { companyId, agentId, executionWorkspaceId: workspace, config, runId: randomUUID() };
   const lease = await driver.onEnvironmentAcquireLease(params);
   console.log("Acquired", lease.providerLeaseId);
   try {

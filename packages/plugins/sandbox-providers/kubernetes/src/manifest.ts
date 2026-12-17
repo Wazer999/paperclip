@@ -28,9 +28,14 @@ const manifest: PaperclipPluginManifestV1 = {
         properties: {
           selfHosted: {
             type: "object",
-            description: "Pre-provisioned user namespace runtime with an image and agent access map.",
-            properties: { image: { type: "string" }, agents: { type: "object" } },
-            required: ["image", "agents"],
+            description: "User namespace runtime with dynamically provisioned quota-backed volumes.",
+            properties: {
+              image: { type: "string" },
+              personalMiB: { type: "integer", minimum: 64, maximum: 99999, default: 2048 },
+              companyMiB: { type: "integer", minimum: 64, maximum: 99999 },
+              workspaceMiB: { type: "integer", minimum: 64, maximum: 99999 },
+            },
+            required: ["image"],
           },
           defaultResources: { type: "object" },
           inCluster: {

@@ -43,7 +43,7 @@ if [[ ! -e .env ]]; then
 fi
 install -d -m 750 -o root -g 1000 driver
 if [[ ! -e driver/profile.json ]]; then
-  echo '{"selfHosted":{"image":"localhost/pc-agent:1","agents":{}}}' > driver/profile.json
+  echo '{"selfHosted":{"image":"localhost/pc-agent:1","personalMiB":2048}}' > driver/profile.json
   chown root:1000 driver/profile.json
   chmod 640 driver/profile.json
 fi

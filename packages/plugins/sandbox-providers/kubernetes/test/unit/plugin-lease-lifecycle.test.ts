@@ -46,18 +46,29 @@ beforeEach(() => {
 describe("self-hosted leases", () => {
   it("exports the mounted workspace for native transfers before workspace realization", async () => {
     const agentId = "00000000-0000-4000-8000-000000000001";
+    const createClaim = vi.fn();
+    const createPolicy = vi.fn();
+    const createCustom = vi.fn().mockResolvedValue({ metadata: { uid: "sandbox-uid" } });
     h.clients = {
       custom: {
-        createNamespacedCustomObject: vi.fn().mockResolvedValue({ metadata: { uid: "sandbox-uid" } }),
-        getNamespacedCustomObject: vi.fn().mockResolvedValue(readySandboxCr("agent-pod")),
+        createNamespacedCustomObject: createCustom,
+        getNamespacedCustomObject: vi.fn().mockRejectedValueOnce(notFound()).mockResolvedValue(readySandboxCr("agent-pod")),
       },
       core: {
         readNamespace: vi.fn().mockResolvedValue({
           metadata: { labels: { "paperclip.io/company-id": "acme", "paperclip.io/runtime": "userns" } },
         }),
         createNamespacedSecret: vi.fn(),
+        createNamespacedPersistentVolumeClaim: createClaim,
+        readNamespacedPersistentVolumeClaim: vi.fn().mockRejectedValueOnce(notFound()).mockResolvedValue({
+          spec: { storageClassName: "", resources: { requests: { storage: "2Gi" } } },
+          status: { phase: "Bound", capacity: { storage: "2Gi" } },
+        }),
       },
-      networking: { readNamespacedNetworkPolicy: vi.fn() },
+      networking: {
+        readNamespacedNetworkPolicy: vi.fn().mockRejectedValue(notFound()),
+        createNamespacedNetworkPolicy: createPolicy,
+      },
     };
     const lease = await plugin.definition.onEnvironmentAcquireLease!({
       driverKey: "kubernetes", companyId: "acme", environmentId: "env-1", runId: "run-1", agentId,
@@ -65,13 +76,16 @@ describe("self-hosted leases", () => {
       requestedExpiresAt: new Date(Date.now() + 60_000).toISOString(),
       config: {
         ...CONFIG, egressMode: "cilium",
-        selfHosted: { image: "localhost/agent:1", agents: { [agentId]: {} } },
+        selfHosted: { image: "localhost/agent:1" },
       },
     });
     expect(lease.metadata).toMatchObject({ remoteCwd: "/workspace", nativeFileSyncUnsupported: false });
-    expect(h.clients.custom).toHaveProperty("createNamespacedCustomObject");
-    const { createNamespacedCustomObject } = h.clients.custom as { createNamespacedCustomObject: ReturnType<typeof vi.fn> };
-    expect(createNamespacedCustomObject).toHaveBeenCalledWith(expect.objectContaining({
+    expect(createClaim).toHaveBeenCalledWith(expect.objectContaining({
+      body: expect.objectContaining({ metadata: { name: "pc-" + agentId, labels: { "paperclip.io/storage": "local-quota" } } }),
+    }));
+    expect(createPolicy.mock.invocationCallOrder[0]).toBeLessThan(createClaim.mock.invocationCallOrder[0]!);
+    expect(createClaim.mock.invocationCallOrder[0]).toBeLessThan(createCustom.mock.invocationCallOrder[1]!);
+    expect(createCustom).toHaveBeenCalledWith(expect.objectContaining({
       body: expect.objectContaining({ spec: expect.objectContaining({
         shutdownTime: lease.expiresAt, shutdownPolicy: "Delete",
       }) }),

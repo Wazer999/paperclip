@@ -4,7 +4,7 @@ This profile targets one company on a **dedicated Debian 13 host** with systemd,
 
 ## Build and installation
 
-Use the branch based on v2026.1214.0. On a Linux build machine with Node 24, pnpm 9.15.4 and this checkout, run from the repository root:
+On a Linux build machine with Node 24, pnpm 9.15.4 and this checkout, run from the repository root:
 
 ```bash
 pnpm install --frozen-lockfile --ignore-scripts
@@ -27,15 +27,18 @@ The board initially binds to loopback. Forward port 3100 over SSH and claim the 
 
 ## Enable agents
 
-Create the company and agents on the board. The deployment worker reads driver/profile.json and a scoped kubeconfig on every call. An unknown agent cannot acquire a lease. Run once per approved agent, substituting actual UUIDs. Repeat with the same sizes after changes.
+Create the company in Paperclip, then configure the runtime namespace once.
 
 ```bash
-sudo env PERSONAL_MIB=2048 TEAM_MIB=4096 COMPANY_MIB=1024 bash enroll.sh "$COMPANY_ID" "$AGENT_ID" dev
-sudo bash packages.sh "$COMPANY_ID" "$AGENT_ID"  # optional Debian HTTPS
-sudo systemctl status pc-driver-refresh.timer
+sudo bash configure-company.sh "$COMPANY_ID"
+sudo systemctl status pc-quota-volumes.service pc-driver-refresh.timer
 ```
 
-Omit the team argument to deny team access. Omit COMPANY_MIB to deny company access. New leases use the updated grants. Stop running leases before revoking access. The timer rotates a 24-hour service account token every eight hours. Re-enroll after a node IP change. Protect .env, driver, all Docker volumes, /var/lib/pc-volumes and the K3s datastore. The driver can create workloads and exec in its namespace. Never give its kubeconfig to agents.
+Create or hire agents through Paperclip. The existing hiring permission and board approval settings still govern who can hire. On first allocation the plugin uses the saved agent ID from Paperclip, applies network policy, requests PVCs, waits for them to bind and creates the Sandbox. No host step is required per agent. A probe that needs storage must use a saved agent.
+
+Set the image and quotas under selfHosted in the root-owned driver/profile.json file. personalMiB defaults to 2048. Set companyMiB to give the company's agents a shared volume at /shared/company. Set workspaceMiB to give agents executing in the same assigned Paperclip execution workspace a shared volume at /shared/team. Both shared mounts are optional and have independent quotas. A run without an assigned execution workspace cannot receive that workspace's volume.
+
+The systemd service watches PVCs in the configured namespace and binds Retain local PVs backed by preallocated ext4 files. It only accepts the configured claim name and size conventions. The timer rotates a 24-hour driver token every eight hours. Run configure-company.sh again after a node IP change. Protect .env, driver, Docker volumes, /var/lib/pc-volumes and the K3s datastore. The worker's scoped identity can create workloads and exec in its namespace. Agent pods have no Kubernetes credential.
 
 The base image supplies Node, sudo, git and tini. Install the selected harness in a derived image, import it with docker save piped to k3s ctr images import and set selfHosted.image in driver/profile.json to its versioned tag. Use the same architecture as the node. For example, for the release's Pi adapter:
 
@@ -62,5 +65,6 @@ Paperclip normally deletes the Sandbox after a release. The controller also expi
 - Personal ext4 filesystems back /home/paperclip, /workspace and /opt/agent-tools. Each shared filesystem has its own cap. The files are preallocated on disk. Set sizes before first use. Never delete or recreate a volume to resize it. Retain the fstab entries. Back up while quiescent.
 - Put user tools under /opt/agent-tools/bin or ~/.local/bin. Changes to /etc, apt installs, /tmp and other container paths disappear on replacement. Put required packages in EXTRA_PACKAGES at build time and add system configuration to the Dockerfile. Rebuild under a new image tag before switching the profile. There is no automatic replay of arbitrary apt operations.
 - defaultResources.limits at the top level of driver/profile.json controls cpu, memory and ephemeral-storage. Defaults are 1, 1Gi and 1Gi. Kubelet enforces ephemeral storage through eviction. Only the ext4 volumes produce synchronous ENOSPC. The 15% node reserve is a provisioning and eviction threshold. Monitor df -h, kubectl describe node and docker system df. Docker logs rotate and kubelet collects unused images. Never prune volumes.
-- Only explicit network grants apply. api.sh allows the node's TCP 3100 callback and packages.sh allows DNS for deb.debian.org and HTTPS to resolved IPs. FQDN policy is IP based and shared CDN IPs can serve other names. For provider or MCP access use a dedicated restricted endpoint. Never grant a general-purpose proxy. Provider credentials and provider egress are not provisioned by this installer.
-- check.mjs is a direct plugin smoke test for disposable identities. Run it beside plugin.js with a temporary kubeconfig from access.sh and two provisioned agents in the same team with company access. Use node check.mjs COMPANY_UUID AGENT_UUID TEAM SECOND_AGENT_UUID. TEST_EMPTY_VOLUME=1 fills a dedicated test filesystem of at most 256 MiB. Never enable that option on working data. TEST_APT=1 requires packages.sh for the first identity. A successful smoke test does not qualify a model or autonomous team.
+- The baseline policy denies other ingress and egress and permits the node's TCP 3100 callback. Operators can use packages.sh for a selected agent to permit DNS for deb.debian.org and HTTPS to resolved IPs. FQDN policy is IP based and shared CDN IPs can serve other names. For provider or MCP access use a dedicated restricted endpoint. Never grant a general-purpose proxy. Provider credentials and provider egress are not provisioned by this installer.
+- check.mjs is a direct plugin smoke test for disposable identities. Run it beside plugin.js with a temporary kubeconfig from access.sh and the company profile as profile.json. Enable both shared volumes, then run node check.mjs COMPANY_UUID AGENT_UUID WORKSPACE_UUID SECOND_AGENT_UUID. TEST_EMPTY_VOLUME=1 exercises ENOSPC on a disposable personal quota of at most 256 MiB. TEST_APT=1 requires packages.sh for the first identity. Use the same quota settings as the host provisioner.
+- To migrate an earlier draft deployment, keep the current PVCs and fstab. Remove the old selfHosted.agents map from the profile and set the matching sizes before running configure-company.sh. Existing personal and company claims keep their names. Old manually named team volumes are retained and can be copied into the relevant execution workspace by an administrator. The provisioner does not reclaim data from deleted claims.

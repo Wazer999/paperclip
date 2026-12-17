@@ -3,7 +3,7 @@ import { runWorker } from "@paperclipai/plugin-sdk";
 import plugin from "../src/plugin.js";
 
 // The forced Kubernetes bootstrap only supplies the standard provider fields.
-// Keep the operator's access map and credential outside editable board config.
+// Keep quota policy and the Kubernetes credential outside editable board config.
 const definition = { ...plugin.definition };
 for (const [name, hook] of Object.entries(plugin.definition)) {
   if (!name.startsWith("onEnvironment") || typeof hook !== "function") continue;
