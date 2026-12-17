@@ -1,6 +1,12 @@
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  adapterExecutionTargetRemoteCwd,
+  readAdapterExecutionTarget,
+  resolveAdapterExecutionTargetCommandForLogs,
+  runAdapterExecutionTargetProcess,
+} from "@paperclipai/adapter-utils/execution-target";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "../types.js";
 import {
   asString,
@@ -25,7 +31,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // that the already-created process did no billable work.
       spawned = true;
       await ctx.onSpawn?.(meta);
-    } });
+    } }, () => { spawned = true; });
   } catch (error) {
     if (spawned) throw error;
     return { exitCode: 1, signal: null, timedOut: false,
@@ -35,13 +41,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 }
 
-async function executeProcess(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+async function executeProcess(ctx: AdapterExecutionContext, onRemoteDispatch: () => void): Promise<AdapterExecutionResult> {
   const { runId, agent, config, onLog, onMeta, authToken } = ctx;
   const command = asString(config.command, "");
   if (!command) throw new Error("Process adapter missing command");
 
   const args = asStringArray(config.args);
-  const cwd = asString(config.cwd, process.cwd());
+  const target = readAdapterExecutionTarget({
+    executionTarget: ctx.executionTarget,
+    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+  });
+  if (ctx.executionTarget && !target) throw new Error("Process adapter could not resolve its execution target");
+  const localCwd = asString(config.cwd, process.cwd());
+  const cwd = adapterExecutionTargetRemoteCwd(target, localCwd);
   const envConfig = parseObject(config.env);
   const env: Record<string, string> = {
     ...buildPaperclipEnv(agent, ctx.agentIdentity),
@@ -62,8 +74,11 @@ async function executeProcess(ctx: AdapterExecutionContext): Promise<AdapterExec
   // the child env is built inside runChildProcess from
   // sanitizeInheritedPaperclipEnv(process.env) + env, so a PAPERCLIP_API_KEY
   // on the server process never reaches the child.
-  const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
-  const resolvedCommand = await resolveCommandForLogs(command, cwd, runtimeEnv);
+  const remote = target?.kind === "remote";
+  const runtimeEnv = remote ? env : ensurePathInEnv({ ...process.env, ...env });
+  const resolvedCommand = remote
+    ? await resolveAdapterExecutionTargetCommandForLogs(command, target, cwd, runtimeEnv)
+    : await resolveCommandForLogs(command, cwd, runtimeEnv);
   const loggedEnv = buildInvocationEnvForLogs(env, {
     runtimeEnv,
     includeRuntimeKeys: ["HOME"],
@@ -89,15 +104,36 @@ async function executeProcess(ctx: AdapterExecutionContext): Promise<AdapterExec
   env.PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE = "";
   let proc: Awaited<ReturnType<typeof runChildProcess>>;
   try {
-    if (typeof instructions.text === "string" && instructions.text) {
-      instructionsDirectory = await mkdtemp(join(tmpdir(), "paperclip-connection-instructions-"));
-      const instructionsFile = join(instructionsDirectory, "instructions.json");
-      await writeFile(instructionsFile, JSON.stringify(instructions), { mode: 0o600 });
-      env.PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE = instructionsFile;
+    if (remote) {
+      // Prepare and remove the instructions inside the same command session.
+      // Pass their contents over stdin so they stay out of exec arguments.
+      const instructionBody = typeof instructions.text === "string" && instructions.text
+        ? JSON.stringify(instructions) : undefined;
+      const script = [
+        "set -eu",
+        'directory=$(mktemp -d)',
+        "trap 'rm -rf -- \"$directory\"' EXIT",
+        'export PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE="$directory/instructions.json"',
+        `head -c ${Buffer.byteLength(instructionBody ?? "")} > "$PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE"`,
+        '"$@"',
+      ].join("\n");
+      onRemoteDispatch();
+      proc = await runAdapterExecutionTargetProcess(
+        runId, target, instructionBody ? "/bin/sh" : command,
+        instructionBody ? ["-c", script, "paperclip", command, ...args] : args,
+        { cwd, env, timeoutSec, graceSec, onLog, stdin: instructionBody },
+      );
+    } else {
+      if (typeof instructions.text === "string" && instructions.text) {
+        instructionsDirectory = await mkdtemp(join(tmpdir(), "paperclip-connection-instructions-"));
+        const instructionsFile = join(instructionsDirectory, "instructions.json");
+        await writeFile(instructionsFile, JSON.stringify(instructions), { mode: 0o600 });
+        env.PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE = instructionsFile;
+      }
+      proc = await runChildProcess(runId, command, args, {
+        cwd, env, timeoutSec, graceSec, onLog, onSpawn: ctx.onSpawn,
+      });
     }
-    proc = await runChildProcess(runId, command, args, {
-      cwd, env, timeoutSec, graceSec, onLog, onSpawn: ctx.onSpawn,
-    });
   } finally {
     if (instructionsDirectory) await rm(instructionsDirectory, { recursive: true, force: true });
   }

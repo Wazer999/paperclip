@@ -313,8 +313,13 @@ const plugin = definePlugin({
     // Emit a runtime warning if FQDNs are configured but egressMode=standard
     // cannot enforce them. Mirrors the validateConfig warning so operators see
     // it in paperclip-server logs even if they missed the validation step.
-    const adapterDefaultsForWarn = getAdapterDefaults(effectiveAdapterType, config.adapters);
-    const totalFqdnsForWarn = [...adapterDefaultsForWarn.allowFqdns, ...config.egressAllowFqdns];
+    // A self-hosted image supplies its own binaries and receives neither the
+    // stock image nor its credentials. An explicit registry still limits types.
+    const adapterDefaults = getAdapterDefaults(
+      config.selfHosted && !config.adapters ? config.adapterType : effectiveAdapterType,
+      config.adapters,
+    );
+    const totalFqdnsForWarn = [...adapterDefaults.allowFqdns, ...config.egressAllowFqdns];
     if (config.egressMode === "standard" && totalFqdnsForWarn.length > 0) {
       if (config.egressAllowCidrs.length === 0) {
         console.warn(
@@ -333,9 +338,7 @@ const plugin = definePlugin({
     });
     const clients = makeKubeClients(kc);
 
-    // Ensure the tenant namespace and all its RBAC / network policy resources
-    // exist before we try to create the Job.
-    const adapterDefaults = getAdapterDefaults(effectiveAdapterType, config.adapters);
+    // Ensure the tenant and network policies before creating the workload.
 
     const storage = config.selfHosted && resolveStorage(config.selfHosted, params.agentId);
     const scopedNetworkEgress = parseScopedNetworkEgressGrant(params.executionWorkspaceSettings);
@@ -364,6 +367,13 @@ const plugin = definePlugin({
       resourceQuota: DEFAULT_RESOURCE_QUOTA,
     });
 
+    const requestedDeadline = params.requestedExpiresAt == null
+      ? Infinity : Date.parse(params.requestedExpiresAt);
+    const deadline = Math.min(requestedDeadline, Date.now() + config.podActivityDeadlineSec * 1000);
+    if (storage && (!Number.isFinite(deadline) || deadline <= Date.now())) {
+      throw new Error("Self-hosted sandbox deadline must be valid and in the future");
+    }
+    const shutdownTime = storage ? new Date(deadline).toISOString() : undefined;
     const jobName = `pc-${newRunUlidDns()}`;
     const secretName = `${jobName}-env`;
 
@@ -389,6 +399,7 @@ const plugin = definePlugin({
           namespace,
           sandboxName: jobName,
           storage,
+          shutdownTime,
           adapterType: effectiveAdapterType,
           image,
           envSecretName: secretName,
@@ -464,6 +475,8 @@ const plugin = definePlugin({
     const podName = await orchestrator.findPod(clients, namespace, jobName);
 
     const leaseMetadata: KubernetesLeaseMetadata = {
+      // Projectless runs can transfer harness assets before realizing a workspace.
+      ...(storage ? { remoteCwd: "/workspace" } : {}),
       namespace,
       jobName,
       podName,
@@ -480,6 +493,7 @@ const plugin = definePlugin({
 
     return {
       providerLeaseId: jobName,
+      ...(shutdownTime ? { expiresAt: shutdownTime } : {}),
       metadata: leaseMetadata as unknown as Record<string, unknown>,
     };
   },
@@ -539,6 +553,9 @@ const plugin = definePlugin({
     }
 
     const leaseMetadata: KubernetesLeaseMetadata = {
+      ...(typeof params.leaseMetadata?.remoteCwd === "string"
+        ? { remoteCwd: params.leaseMetadata.remoteCwd }
+        : config.selfHosted ? { remoteCwd: "/workspace" } : {}),
       namespace,
       jobName: params.providerLeaseId,
       podName: check.podName,
@@ -843,7 +860,7 @@ const plugin = definePlugin({
               namespace,
               podName,
               "agent",
-              ["/bin/sh", "-c", script],
+              wrapCommandWithEnv(["/bin/sh", "-c", script], undefined, params.cwd),
               base64Body,
               flushTimeoutMs,
             );
@@ -894,7 +911,7 @@ const plugin = definePlugin({
       // OpenCode config, plus helper settings like small_model/provider routing) never
       // reaches the harness, which falls back to its in-image HOME config -> wrong or
       // partial behaviour.
-      const execCommand = wrapCommandWithEnv(baseExecCommand, params.env);
+      const execCommand = wrapCommandWithEnv(baseExecCommand, params.env, params.cwd);
 
       // Remaining share of the caller's budget after the readiness wait (floor
       // of 5s so an exec attempt is still made when readiness consumed most of

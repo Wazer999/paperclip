@@ -18,6 +18,7 @@
 
 export interface BuildSandboxCrManifestInput {
   storage?: ReturnType<typeof import("./self-hosted.js").resolveStorage>;
+  shutdownTime?: string;
   namespace: string;
   sandboxName: string;
   adapterType: string;
@@ -51,6 +52,7 @@ export function buildSandboxCrManifest(
       // explicit delete.
     },
     spec: {
+      ...(input.shutdownTime ? { shutdownTime: input.shutdownTime, shutdownPolicy: "Delete" } : {}),
       podTemplate: {
         metadata: {
           labels: podLabels,
