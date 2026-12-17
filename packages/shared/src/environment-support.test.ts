@@ -11,8 +11,9 @@ import {
 } from "./environment-support.js";
 
 describe("isSandboxProviderSupportedForAdapter", () => {
-  it("allows Process adapters to execute through SSH and sandbox targets", () => {
-    expect(supportedEnvironmentDriversForAdapter("process")).toEqual(["local", "ssh", "sandbox"]);
+  it("allows Process adapters to execute in a sandbox", () => {
+    expect(supportedEnvironmentDriversForAdapter("process")).toEqual(["local", "sandbox"]);
+    expect(isSandboxProviderSupportedForAdapter("process", "kubernetes", ["kubernetes"])).toBe(true);
   });
 
   it("treats Paperclip Runner as a remote-managed adapter", () => {
