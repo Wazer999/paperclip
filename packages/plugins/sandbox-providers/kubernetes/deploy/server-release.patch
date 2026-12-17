@@ -106,7 +106,7 @@ index 2c9fc5dac..50c3101b2 100644
      if (instructionsDirectory) await rm(instructionsDirectory, { recursive: true, force: true });
    }
 diff --git a/server/src/adapters/process/test.ts b/server/src/adapters/process/test.ts
-index df0521c8d..269e23b92 100644
+index df0521c8d..f3a7fed30 100644
 --- a/server/src/adapters/process/test.ts
 +++ b/server/src/adapters/process/test.ts
 @@ -3,11 +3,14 @@ import type {
@@ -141,7 +141,7 @@ index df0521c8d..269e23b92 100644
  
    try {
 -    await ensureAbsoluteDirectory(cwd);
-+    await ensureAdapterExecutionTargetDirectory("process-probe", target, cwd, { env: {} });
++    await ensureAdapterExecutionTargetDirectory("process-probe", target, cwd, { cwd, env: {} });
      checks.push({
        code: "process_cwd_valid",
        level: "info",

@@ -45,7 +45,7 @@ export async function testEnvironment(
   }
 
   try {
-    await ensureAdapterExecutionTargetDirectory("process-probe", target, cwd, { env: {} });
+    await ensureAdapterExecutionTargetDirectory("process-probe", target, cwd, { cwd, env: {} });
     checks.push({
       code: "process_cwd_valid",
       level: "info",
