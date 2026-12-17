@@ -17,6 +17,7 @@ import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-co
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible } from "@paperclipai/shared";
 import { testAgentSetup } from "@/lib/test-agent-setup";
+import { agentDetailQueryKey } from "../lib/agent-detail-query";
 import { setupEfforts } from "../lib/agent-setup-fields";
 import { RuntimeTestCard } from "./RuntimeTestCard";
 import { agentSetupInProgress, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
@@ -141,7 +142,7 @@ import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 type AgentConfigFormProps = {
   adapterModels?: AdapterModel[];
   onDirtyChange?: (dirty: boolean) => void;
-  onSaveActionChange?: (save: (() => void) | null) => void;
+  onSaveActionChange?: (save: (() => Promise<boolean> | boolean | void) | null) => void;
   onCancelActionChange?: (cancel: (() => void) | null) => void;
   onTestActionChange?: (test: (() => void) | null) => void;
   onTestActionStateChange?: (state: { disabled: boolean; pending: boolean }) => void;
@@ -722,10 +723,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     setEnvironmentEditorKey(key => key + 1);
   }, []);
 
-  const handleSave = useCallback(async () => {
-    if (isCreate) return;
+  const handleSave = useCallback(async (): Promise<boolean> => {
+    if (isCreate) return false;
     const flushResult = flushEnvironmentDraft();
-    if (flushResult.status === "blocked") return;
+    if (flushResult.status === "blocked") return false;
     const flushedEnv = flushResult.status === "flushed" ? flushResult.value : null;
     const nextOverlay = flushedEnv
       ? {
@@ -736,8 +737,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           },
         }
       : overlay;
-    if (!isOverlayDirty(nextOverlay)) return;
+    if (!isOverlayDirty(nextOverlay)) return true;
     await props.onSave(buildAgentUpdatePatch(props.agent, nextOverlay));
+    return true;
   }, [isCreate, isDirty, overlay, props]);
 
   useEffect(() => {
@@ -1192,9 +1194,11 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const cloudHarnessAllowed = !cloud || harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
   const aiAccounts = useQuery({
-    queryKey: ["ai-connections", selectedCompanyId, isCreate ? undefined : props.agent.id],
-    queryFn: () => aiConnectionsApi.list(selectedCompanyId!, isCreate ? undefined : props.agent.id),
+    queryKey: ["ai-connections", selectedCompanyId],
+    queryFn: () => aiConnectionsApi.list(selectedCompanyId!),
     enabled: !isCreate && Boolean(selectedCompanyId && currentAiConnection),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const selectedHarness = aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent);
   const selectedConnectionModel = isCreate ? undefined : String(eff("adapterConfig", "model", config.model) ?? "");
@@ -1227,11 +1231,25 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const accountBoundCatalog = isAccountBoundAcpxAgent(runnerAcpxAgent);
   const antigravityPickerGroup = useMemo(() => antigravityModelGroup(modelAiBinding?.method), [modelAiBinding?.method]);
   const modelCacheIdentity = accountBoundCatalog ? `${modelProvider}:${runnerAcpxAgent}:${isCreate ? "new" : props.agent.id}:${JSON.stringify(modelAiBinding ?? null)}` : runnerAcpxAgent ? `${modelProvider}:${runnerAcpxAgent}` : modelProvider;
-  const connectionModels = useConnectionModels(isExternalRunner || !cloudHarnessAllowed ? null : selectedCompanyId, isCreate ? undefined : modelAiBinding, aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent));
+  const connectionModels = useConnectionModels(
+    isExternalRunner || !cloudHarnessAllowed ? null : selectedCompanyId,
+    isCreate ? undefined : modelAiBinding,
+    aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent),
+  );
   // Fetch adapter models for the effective provider, including unsaved changes.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
   const allowAdapterRefresh = supportsAdapterModelRefresh(adapterType)
     && (!cloud || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
+  const savedAgentCatalogProvider = !isCreate && props.agent.adapterType === "paperclip_runner"
+    ? String(props.agent.adapterConfig.provider ?? "codex")
+    : undefined;
+  const canReuseExternalModels = !isCreate
+    && externalModels !== undefined
+    && !accountBoundCatalog
+    && !runnerAcpxAgent
+    && adapterType === props.agent.adapterType
+    && modelProvider === savedAgentCatalogProvider
+    && !(currentDefaultEnvironmentId || null);
   const modelQueryKey = selectedCompanyId
     ? queryKeys.agents.adapterModels(selectedCompanyId, modelAdapterType, currentDefaultEnvironmentId || null, modelCacheIdentity)
     : ["agents", "none", "adapter-models", adapterType];
@@ -1244,14 +1262,32 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       aiConnection: modelAiBinding,
       agentId: isCreate ? undefined : props.agent.id,
     }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
     ...(accountBoundCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
-    enabled: Boolean(selectedCompanyId) && cloudHarnessAllowed && !isExternalRunner && !connectionModels,
+    enabled: Boolean(selectedCompanyId) && cloudHarnessAllowed && !isExternalRunner && !connectionModels && !canReuseExternalModels,
   });
   const { data: fetchedModels, error: fetchedModelsError, isLoading: fetchingModels, refetch: refreshConnectionModels } = fetchedModelsQuery;
   const fetchedModelsView = useQueryView(fetchedModelsQuery);
   const accountModelScope = accountBoundCatalog ? JSON.stringify(modelQueryKey) : null;
+  const prevAccountModelScopeRef = useRef(accountModelScope);
+  const isFetchingModelsRef = useRef(fetchedModelsQuery.isFetching);
+  isFetchingModelsRef.current = fetchedModelsQuery.isFetching;
   useEffect(() => {
-    if (accountModelScope && selectedCompanyId && cloudHarnessAllowed && !isExternalRunner && !connectionModels) void refreshConnectionModels();
+    const prevScope = prevAccountModelScopeRef.current;
+    prevAccountModelScopeRef.current = accountModelScope;
+    if (
+      accountModelScope &&
+      prevScope !== null &&
+      prevScope !== accountModelScope &&
+      selectedCompanyId &&
+      cloudHarnessAllowed &&
+      !isExternalRunner &&
+      !connectionModels &&
+      !isFetchingModelsRef.current
+    ) {
+      void refreshConnectionModels();
+    }
   }, [accountModelScope, selectedCompanyId, cloudHarnessAllowed, isExternalRunner, connectionModels, refreshConnectionModels]);
   const modelRefreshScope = hashKey(modelQueryKey);
   const pendingModelRefreshes = useRef(new Set<string>());
@@ -1313,6 +1349,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     // every adapter without a per-adapter edit.
     hideInstructionsFile: hideInstructionsFile || hideHostPaths || isExternalRunner,
     managedSandboxOnly: hideHostPaths || isExternalRunner,
+    perTurnOnly: runnerDiscovery.data?.find(item => item.type === "paperclip_runner")?.warmAdapters?.includes(productHarnessName) === false,
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
     museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
@@ -1465,7 +1502,17 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const [testActionPending, setTestActionPending] = useState(false);
   const [testActionError, setTestActionError] = useState<string | null>(null);
-  const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
+  const agentDetailUpdatedAt = props.mode === "edit"
+    ? (queryClient.getQueryState(agentDetailQueryKey(props.agent.id, props.agent.companyId))?.dataUpdatedAt
+      || (props.agent.urlKey
+        ? queryClient.getQueryState(agentDetailQueryKey(props.agent.urlKey, props.agent.companyId))?.dataUpdatedAt
+        : undefined)
+      || undefined)
+    : undefined;
+  const lifecycle = useAgentLifecycleStatus(
+    props.mode === "edit" ? props.agent : undefined,
+    agentDetailUpdatedAt ? { initialDataUpdatedAt: agentDetailUpdatedAt } : undefined,
+  );
   const agentSettingUp = props.mode === "edit"
     && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
   const testActionLabel = "Test";
@@ -2614,18 +2661,20 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Max concurrent runs" hint={help.maxConcurrentRuns}>
-                <DraftNumberInput
-                  value={eff(
-                    "heartbeat",
-                    "maxConcurrentRuns",
-                    Number(heartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS),
-                  )}
-                  onCommit={(v) => mark("heartbeat", "maxConcurrentRuns", v)}
-                  immediate
-                  className={inputClass}
-                />
-              </Field>
+              {!isExternalRunner && (
+                <Field label="Max concurrent runs" hint={help.maxConcurrentRuns}>
+                  <DraftNumberInput
+                    value={eff(
+                      "heartbeat",
+                      "maxConcurrentRuns",
+                      Number(heartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS),
+                    )}
+                    onCommit={(v) => mark("heartbeat", "maxConcurrentRuns", v)}
+                    immediate
+                    className={inputClass}
+                  />
+                </Field>
+              )}
               <div className="rounded-md border border-border/70 px-3 py-2">
                 <ToggleField
                   label="Continue after max-turn stop"
@@ -2876,6 +2925,7 @@ export type AdapterLoginPanelProps = AdapterLoginDescriptor & {
   // timeout), excluding user cancellations and in-flight retries.
   onLoginFailed?: () => void;
   onOpenAuthorization?: () => void;
+  onReopenAuthorization?: () => void;
   onSubmitReady?: (submit: (() => void) | null) => void;
   onRetryReady?: (retry: (() => void) | null) => void;
   chrome?: AdapterLoginChrome;
@@ -2883,6 +2933,8 @@ export type AdapterLoginPanelProps = AdapterLoginDescriptor & {
    * The address the customer has to open, once the server has produced one.
    */
   onPromptReady?: (authorizationUrl: string | null) => void;
+  /** Reports the active login session id (or null when idle/cleared). */
+  onSessionChange?: (sessionId: string | null) => void;
 };
 
 // The login panel dispatcher. It picks the panel from the projected panel mode,
@@ -2960,10 +3012,17 @@ function DisplayedCodeLoginPanel({
   aiConnection,
   onPromptReady,
   onOpenAuthorization,
+  onReopenAuthorization,
   onRetryReady,
   onLoginFailed,
+  onSessionChange,
 }: AdapterLoginPanelProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const onSessionChangeRef = useRef(onSessionChange);
+  onSessionChangeRef.current = onSessionChange;
+  useEffect(() => {
+    onSessionChangeRef.current?.(sessionId);
+  }, [sessionId]);
   const automaticComputer = Boolean(requiresAgent && !agentId && aiConnection);
   const cancellation = useAdapterLoginCancellation(loginActive, companyId, adapterType, false, sessionId, { environmentId, aiConnection });
   const [retrying, setRetrying] = useState(false);
@@ -3327,6 +3386,7 @@ function DisplayedCodeLoginPanel({
       : undefined;
     return (
       <ProviderSubscriptionCard
+        adapterType={adapterType}
         loading={retryLogin.isPending || (!prompt && !failure)}
         failure={failure}
         failureMessage={requiresAgent ? startError ?? undefined : undefined}
@@ -3335,6 +3395,7 @@ function DisplayedCodeLoginPanel({
         providerName={connectSourceName(adapterType)}
         authorizationUrl={prompt?.url}
         onOpenAuthorization={onOpenAuthorization}
+        onReopenAuthorization={onReopenAuthorization}
         mode="displayed_code"
       >
         {failure ? (
@@ -3552,10 +3613,17 @@ function SubmittedBrowserCodeLoginPanel({
   aiConnection,
   onPromptReady,
   onOpenAuthorization,
+  onReopenAuthorization,
   onSubmitReady,
   onRetryReady,
+  onSessionChange,
 }: AdapterLoginPanelProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const onSessionChangeRef = useRef(onSessionChange);
+  onSessionChangeRef.current = onSessionChange;
+  useEffect(() => {
+    onSessionChangeRef.current?.(sessionId);
+  }, [sessionId]);
   const automaticComputer = Boolean(requiresAgent && !agentId && aiConnection);
   const cancellation = useAdapterLoginCancellation(loginActive, companyId, adapterType, true, sessionId, { environmentId, aiConnection });
   const [retrying, setRetrying] = useState(false);
@@ -4148,7 +4216,14 @@ function SubmittedBrowserCodeLoginPanel({
   retryActionRef.current = retryAction;
   const onRetryReadyRef = useRef(onRetryReady);
   onRetryReadyRef.current = onRetryReady;
-  const onboardingFailed = Boolean(startError || isFailure || timedOut || statusQuery.isError || promptQuery.isError);
+  const statusView = useQueryView(statusQuery);
+  const promptView = useQueryView(promptQuery);
+  // Returning from Claude triggers a status refresh. A connection interruption
+  // does not invalidate the login or its code: keep the field and let polling
+  // recover. The server deadline still bounds the attempt during an outage.
+  const onboardingFailed = Boolean(startError || isFailure || timedOut ||
+    (statusView.kind === "error" && statusView.errorKind !== "transient") ||
+    (promptView.kind === "error" && promptView.errorKind !== "transient"));
   const retryReady = onboardingFailed && !retryLogin.isPending && !startLogin.isPending;
   useEffect(() => {
     onRetryReadyRef.current?.(retryReady ? () => retryActionRef.current() : null);
@@ -4178,6 +4253,7 @@ function SubmittedBrowserCodeLoginPanel({
         : undefined;
     return (
       <ProviderSubscriptionCard
+        adapterType={adapterType}
         loading={retryLogin.isPending || (!authorizationUrl && !failure)}
         failure={failure}
         failureMessage={onboardingFailureMessage}
@@ -4186,6 +4262,7 @@ function SubmittedBrowserCodeLoginPanel({
         providerName={connectSourceName(adapterType)}
         authorizationUrl={authorizationUrl ?? undefined}
         onOpenAuthorization={onOpenAuthorization}
+        onReopenAuthorization={onReopenAuthorization}
         mode="submitted_code"
       >
         {/* The plain-HTTP advisory survives the redesign. It is the one thing on
@@ -4623,11 +4700,6 @@ export function ModelDropdown({
         entries: [...entries].sort((a, b) => a.id.localeCompare(b.id)),
       }));
   }, [filteredModels, groupByProvider, preserveOrder, groupModel]);
-  const entryLabel = (model: AdapterModel) => {
-    const entry = groupModel?.(model);
-    return entry ? (entry.note ? `${entry.label} · ${entry.note}` : entry.label) : model.label;
-  };
-
   async function handleDetectModel() {
     if (!onDetectModel) return;
     setDetectingModel(true);
@@ -4665,9 +4737,9 @@ export function ModelDropdown({
           {extraModels.map(id => <option key={id} value={id}>{models.find(model => model.id === id)?.label ?? id}</option>)}
           {groupedModels.map(({ provider, heading, entries }) => groupByProvider || heading ? (
             <optgroup key={provider} label={heading ?? provider}>
-              {entries.map(model => <option key={model.id} value={model.id}>{groupByProvider ? model.label : entryLabel(model)}</option>)}
+              {entries.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
             </optgroup>
-          ) : entries.map(model => <option key={model.id} value={model.id}>{entryLabel(model)}</option>))}
+          ) : entries.map(model => <option key={model.id} value={model.id}>{model.label}</option>))}
           {creatable && <option value={customOption}>Enter custom model…</option>}
         </NativeSelect>
         {enteringCustomModel && (

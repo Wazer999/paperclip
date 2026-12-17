@@ -33,10 +33,12 @@ Implement these hooks:
 - `onEnvironmentDestroyLease`
 
 Task execution does not require `onEnvironmentExecute` or
-`onEnvironmentRealizeWorkspace`. The task API has no shell command or file installation
-operation. Use a separate workflow to install agent files. Providers that
-advertise `workspaceFileReadVersion: 1` can return task output files through the
-bounded `read_file` operation for attachments and deliverables.
+`onEnvironmentRealizeWorkspace`. The task API has no shell command. Use a separate
+workflow to install agent files. Providers that advertise `workspaceFileReadVersion: 1`
+can return task output files through the bounded `read_file` operation for
+attachments and deliverables. Providers that advertise `workspaceFileWriteVersion: 1`
+let Core install verified API artifacts (`download_artifact`) into the task
+workspace through the create-only `write_file` operation.
 
 Core supports per-turn workspace sessions with Codex, OpenCode, and ACPX.
 OpenCode and ACPX require the existing qualified provider profiles.
@@ -404,8 +406,13 @@ A driver declares `warmTaskVersion: 1`, implements `onEnvironmentResumeLease`,
 and returns `warmTaskVersion: 1` from `describe` only when its execution host
 supports authorized run attachment. Newly hired agents targeting such a driver
 are configured for warm execution. Existing agents keep their explicit policy;
-plugin runs without an explicit policy prefer warm execution. There is no
-provider-specific warm gate or additional setting. Existing runs retain their
+plugin runs without an explicit policy prefer warm execution. This applies to
+Claude and Codex. Any other harness needs the driver's own declaration: list it
+in `warmAdapters`, using its `supportedAdapters` name, once the driver has proven
+it keeps that harness warm. Without it, new runs of that harness, including an
+automatic retry of a failed warm run, use one turn at a time. The saved
+choice is not rewritten, and the agent form shows the lifecycle in effect. There
+is no other provider-specific warm gate or additional setting. Existing runs retain their
 admitted lifecycle policy during restart recovery. The existing
 `runnerIdleTimeoutMs` controls bounded retention. Fresh warm admission requires
 a Core-managed credential identity before lease acquisition. The saved warm

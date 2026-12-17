@@ -28,11 +28,13 @@ import type {
   CompanySkillUpdateStatus,
   CompanySkillVersionSummary,
 } from "@paperclipai/shared";
-import { companySkillsApi } from "../api/companySkills";
+import { api } from "../api/client";
+import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
 import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
+import { trackSkillsStoreFiltered, trackSkillsSurfaceViewed } from "../lib/analytics/skills-analytics";
 import { useBreadcrumbs, type Breadcrumb } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -2411,7 +2413,7 @@ function SkillList({
     <div>
       {filteredSkills.map((skill) => {
         const expanded = expandedSkillId === skill.id;
-        const tree = buildTree(skill.fileInventory);
+        const tree = expanded ? buildTree(skill.fileInventory) : [];
         const source = sourceMeta(skill.sourceBadge, skill.sourceLabel);
         const SourceIcon = source.icon;
 
@@ -2806,6 +2808,7 @@ export function SkillDetailPage({
   selectedPath,
   file,
   fileLoading,
+  fileError,
   viewMode,
   editMode,
   draft,
@@ -2848,6 +2851,7 @@ export function SkillDetailPage({
   selectedPath: string;
   file: CompanySkillFileDetail | null | undefined;
   fileLoading: boolean;
+  fileError?: string | null;
   viewMode: "preview" | "code";
   editMode: boolean;
   draft: string;
@@ -3047,7 +3051,7 @@ export function SkillDetailPage({
           {fileLoading ? (
             <PageSkeleton variant="detail" />
           ) : !file ? (
-            <div className="text-sm text-muted-foreground">Select a file to inspect.</div>
+            <div className="text-sm text-muted-foreground">{fileError ?? "Select a file to inspect."}</div>
           ) : file.encoding === "base64" ? <SkillBinaryFile file={file} /> : editMode && file.editable ? (
             file.markdown ? (
               <MarkdownEditor value={draft} onChange={setDraft} bordered={false} className="min-h-(--sz-520px)" />
@@ -4016,6 +4020,16 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     error: string | null;
   }>({ open: false, catalogSkill: null, conflict: null, defaultSlug: null, defaultForce: false, defaultAction: "install", error: null });
   const [discoverySearch, setDiscoverySearch] = useState("");
+  const [debouncedDiscoverySearch, setDebouncedDiscoverySearch] = useState("");
+  useEffect(() => {
+    const trimmed = discoverySearch.trim();
+    if (!trimmed) {
+      setDebouncedDiscoverySearch("");
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedDiscoverySearch(trimmed), 200);
+    return () => clearTimeout(timer);
+  }, [discoverySearch]);
   const [discoverySort, setDiscoverySort] = useState<DiscoverySort>(collectionView === "authored" ? "recent" : "agents");
   const [createError, setCreateError] = useState<string | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
@@ -4070,6 +4084,43 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const browseRailsEnabled = !streamlinedUiEnabled;
   const visibleDiscoveryCategory = browseRailsEnabled ? discoveryCategory : null;
   const visibleFolderSelection: FolderSelection = browseRailsEnabled ? folderSelection : "all";
+
+  useEffect(() => {
+    trackSkillsSurfaceViewed({
+      surface: isDiscovery ? effectiveDiscoveryTab : selectedCatalogRef ? "discover" : "installed",
+      tab: !isDiscovery && !selectedCatalogRef ? detailTab : undefined,
+    });
+  }, [isDiscovery, effectiveDiscoveryTab, Boolean(selectedCatalogRef), detailTab]);
+
+  const lastSkillsFilterSignatureRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const trimmedQuery = discoverySearch.trim();
+    const hasQuery = trimmedQuery.length > 0;
+    const hasCategoryFilter = Boolean(visibleDiscoveryCategory);
+    const filterSignature = JSON.stringify([
+      trimmedQuery,
+      visibleDiscoveryCategory ?? "",
+      sourceFilter,
+      discoverySort,
+    ]);
+    if (lastSkillsFilterSignatureRef.current === null) {
+      lastSkillsFilterSignatureRef.current = filterSignature;
+      return;
+    }
+    if (lastSkillsFilterSignatureRef.current === filterSignature) return;
+    lastSkillsFilterSignatureRef.current = filterSignature;
+    const timer = window.setTimeout(() => {
+      trackSkillsStoreFiltered({
+        surface: effectiveDiscoveryTab,
+        hasQuery,
+        hasCategoryFilter,
+        sourceFilter,
+        sort: discoverySort,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [effectiveDiscoveryTab, discoverySearch, visibleDiscoveryCategory, sourceFilter, discoverySort]);
 
   function setDiscoveryTab(tab: DiscoveryTab) {
     setSearchParams((current) => withDiscoveryTab(current, tab));
@@ -4179,10 +4230,37 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   }, [streamlinedUiEnabled]);
 
   const skillsQuery = useQuery({
-    queryKey: queryKeys.companySkills.list(selectedCompanyId ?? ""),
-    queryFn: () => companySkillsApi.list(selectedCompanyId!),
+    queryKey: [...queryKeys.companySkills.list(selectedCompanyId ?? ""), "list"],
+    queryFn: ({ signal }) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=list`,
+        { signal },
+      ),
     enabled: Boolean(selectedCompanyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
+  const skillsSearchQuery = useQuery({
+    queryKey: [
+      ...queryKeys.companySkills.list(selectedCompanyId ?? ""),
+      "list",
+      "search",
+      debouncedDiscoverySearch,
+    ],
+    queryFn: ({ signal }) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=list&q=${encodeURIComponent(debouncedDiscoverySearch)}`,
+        { signal },
+      ),
+    enabled: Boolean(selectedCompanyId && isDiscovery && debouncedDiscoverySearch),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const skillsSearchView = useQueryView(skillsSearchQuery);
+  const serverMatchedSkillIds = useMemo(
+    () => new Set((skillsSearchQuery.data ?? []).map((skill) => skill.id)),
+    [skillsSearchQuery.data],
+  );
   const skillFoldersQuery = useQuery({
     queryKey: queryKeys.folders.list(selectedCompanyId ?? "", "skill"),
     queryFn: () => foldersApi.list(selectedCompanyId!, "skill"),
@@ -4327,7 +4405,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             : []),
     ]);
   }, [activeDetail, collectionView, isStudioNew, routeSkillToken, setBreadcrumbs, skillFoldersQuery.data, studioForkFromId]);
-  const activeFile = fileQuery.data ?? displayedFile;
+  const isFileRefused = isSkillFileLinkError(fileQuery.error);
+  const activeFile = isFileRefused ? null : fileQuery.data ?? (fileQuery.error ? null : displayedFile);
 
   function routeForSkill(skill: CompanySkillRouteSubject, path?: string | null) {
     return skillRoute(skill, withRouteSkill(installedSkills, skill), path);
@@ -4361,7 +4440,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       pushToast({
         tone: "success",
         title: "Skills imported",
-        body: `${result.imported.length} skill${result.imported.length === 1 ? "" : "s"} added.`,
+        body: `${result.imported.length} skill${result.imported.length === 1 ? "" : "s"} added to the library. Supported Paperclip Runner agents can discover them on demand — enable or pin on an agent if always-on or required by its adapter.`,
       });
       if (result.warnings[0]) {
         pushToast({ tone: "warn", title: "Import warnings", body: result.warnings[0] });
@@ -4501,6 +4580,10 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         queryKeys.companySkills.list(selectedCompanyId!),
         (current) => current?.map((entry) => entry.id === skill.id ? { ...entry, ...skill } : entry),
       );
+      queryClient.setQueryData<CompanySkillListItem[] | undefined>(
+        [...queryKeys.companySkills.list(selectedCompanyId!), "list"],
+        (current) => current?.map((entry) => entry.id === skill.id ? { ...entry, ...skill } : entry),
+      );
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(selectedCompanyId!) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(selectedCompanyId!, skill.id) }),
@@ -4544,7 +4627,20 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     staleTime: 60_000,
   });
   const catalogListView = useQueryView(catalogListQuery);
-  const discoveryFailure = [skillsView, catalogListView].find((view) => view.kind === "error");
+  const trimmedDiscoverySearch = discoverySearch.trim();
+  const discoverySearchActive = trimmedDiscoverySearch.length > 0;
+  const activeSearchMatchesDebounced = discoverySearchActive && debouncedDiscoverySearch === trimmedDiscoverySearch;
+  const activeSearchQueryPending = Boolean(
+    discoverySearchActive
+      && (!activeSearchMatchesDebounced
+        || skillsSearchQuery.isLoading
+        || skillsSearchView.kind === "reconnecting"),
+  );
+  const discoveryFailure = [
+    skillsView,
+    catalogListView,
+    ...(activeSearchMatchesDebounced ? [skillsSearchView] : []),
+  ].find((view) => view.kind === "error");
 
   const catalogDetailQuery = useQuery({
     queryKey: queryKeys.companySkills.catalogDetail(selectedCatalogRef ?? ""),
@@ -4604,7 +4700,18 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       .map(([slug, count]) => ({ slug, count }))
       .sort((a, b) => b.count - a.count || a.slug.localeCompare(b.slug));
   }, [discoveryTabCards]);
-  const discoverySearchActive = discoverySearch.trim().length > 0;
+  const matchesDiscoveryCardSearch = useCallback(
+    (card: DiscoveryCard) => {
+      if (!discoverySearchActive) return true;
+      if (discoveryMatchesSearch(card, trimmedDiscoverySearch)) return true;
+      return Boolean(
+        card.skillId
+          && activeSearchMatchesDebounced
+          && serverMatchedSkillIds.has(card.skillId),
+      );
+    },
+    [activeSearchMatchesDebounced, discoverySearchActive, serverMatchedSkillIds, trimmedDiscoverySearch],
+  );
   // Selecting a folder shows its whole subtree (folder + descendants), matching
   // the folder-browser model. `null` means no subtree constraint (All/Unfiled).
   const folderSubtreeIds = useMemo(() => {
@@ -4622,10 +4729,10 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         if (visibleFolderSelection === "unfiled" && card.folderId) return false;
         if (folderSubtreeIds && (!card.folderId || !folderSubtreeIds.has(card.folderId))) return false;
       }
-      return discoveryMatchesSearch(card, discoverySearch.trim());
+      return matchesDiscoveryCardSearch(card);
     });
     return sortDiscoveryCards(filtered, discoverySort, effectiveDiscoveryTab === "discover");
-  }, [discoverySearch, discoverySearchActive, discoverySort, discoveryTabCards, effectiveDiscoveryTab, folderSubtreeIds, visibleDiscoveryCategory, visibleFolderSelection]);
+  }, [discoverySearchActive, discoverySort, discoveryTabCards, effectiveDiscoveryTab, folderSubtreeIds, matchesDiscoveryCardSearch, visibleDiscoveryCategory, visibleFolderSelection]);
 
   const selectedCatalogSkill = catalogDetailQuery.data
     ?? (catalogListQuery.data ?? []).find((entry) => entry.id === selectedCatalogRef || entry.key === selectedCatalogRef)
@@ -4678,7 +4785,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       let enableFailures = 0;
       for (const agentId of enableTargets) {
         try {
-          await agentsApi.syncSkills(agentId, [{ key: result.skill.key, versionId: null }], "add", selectedCompanyId ?? undefined);
+          const snapshot = await agentsApi.syncSkills(agentId, [{ key: result.skill.key, versionId: null }], "add", selectedCompanyId ?? undefined);
+          queryClient.setQueryData(queryKeys.agents.skills(agentId), snapshot);
           enabledCount += 1;
         } catch {
           enableFailures += 1;
@@ -4687,6 +4795,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(selectedCompanyId!) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(selectedCompanyId!, result.skill.id) }),
+        ...enableTargets.map((agentId) =>
+          queryClient.invalidateQueries({ queryKey: queryKeys.agents.skills(agentId) }),
+        ),
       ]);
       setInstallDialogState((current) => ({ ...current, open: false, error: null }));
       pushToast({
@@ -4694,8 +4805,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         title: result.action === "created" ? "Skill installed" : result.action === "updated" ? "Skill updated" : "Skill is up to date",
         body: result.action === "created"
           ? enabledCount > 0
-            ? `${result.skill.name} — enabled for ${enabledCount} agent${enabledCount === 1 ? "" : "s"}.`
-            : `${result.skill.name} is in the library but not enabled for any agent yet. Use "Add to agent" to enable it.`
+            ? `${result.skill.name} — pinned always-on for ${enabledCount} agent${enabledCount === 1 ? "" : "s"} and added to the company library.`
+            : `${result.skill.name} is in the library. Supported Paperclip Runner agents can discover it on demand; use "Add to agent" if it should be always-on or used by a legacy adapter.`
           : result.skill.name,
       });
       if (enableFailures > 0) {
@@ -4987,8 +5098,10 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     mutationFn: async (input: { agentId: string; desiredSkills: Array<string | AgentDesiredSkillEntry> }) => {
       return agentsApi.syncSkills(input.agentId, input.desiredSkills, "replace", selectedCompanyId ?? undefined);
     },
-    onSuccess: async () => {
+    onSuccess: async (snapshot, input) => {
+      queryClient.setQueryData(queryKeys.agents.skills(input.agentId), snapshot);
       await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.skills(input.agentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(selectedCompanyId!) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(selectedCompanyId!, selectedSkillId ?? "") }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.versions(selectedCompanyId!, selectedSkillId ?? "") }),
@@ -5094,7 +5207,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     if (!skillFolderResult || effectiveDiscoveryTab !== "installed") return skillFolderResult;
     const scoped = discoveryTabCards.filter((card) => {
       if (visibleDiscoveryCategory && !card.categories.includes(visibleDiscoveryCategory)) return false;
-      return discoveryMatchesSearch(card, discoverySearch.trim());
+      return matchesDiscoveryCardSearch(card);
     });
     const direct = new Map<string, number>();
     let unfiled = 0;
@@ -5115,7 +5228,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         return { ...folder, itemCount };
       }),
     };
-  }, [discoverySearch, discoveryTabCards, effectiveDiscoveryTab, skillFolderResult, visibleDiscoveryCategory]);
+  }, [discoveryTabCards, effectiveDiscoveryTab, matchesDiscoveryCardSearch, skillFolderResult, visibleDiscoveryCategory]);
   const activeSkillFolderDisplayPath = useMemo(
     () => skillFolderDisplayPath(treeFromResult(skillFolderResult), activeDetail?.folderId),
     [skillFolderResult, activeDetail?.folderId],
@@ -5453,7 +5566,13 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onSortChange={setDiscoverySort}
           cards={visibleDiscoveryCards}
           onOpenCard={openDiscoveryCard}
-          loading={skillsQuery.isLoading || catalogListQuery.isLoading || skillsView.kind === "reconnecting" || catalogListView.kind === "reconnecting"}
+          loading={
+            skillsQuery.isLoading
+            || catalogListQuery.isLoading
+            || skillsView.kind === "reconnecting"
+            || catalogListView.kind === "reconnecting"
+            || (activeSearchQueryPending && visibleDiscoveryCards.length === 0)
+          }
           error={discoveryFailure?.error}
           onRetry={discoveryFailure?.retry}
           retrying={discoveryFailure?.isFetching}
@@ -5542,6 +5661,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           selectedPath={selectedPath}
           file={activeFile}
           fileLoading={fileQuery.isLoading && !activeFile}
+          fileError={fileQuery.error ? describeError(fileQuery.error).body : null}
           viewMode={viewMode}
           editMode={editMode}
           draft={draft}

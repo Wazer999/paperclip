@@ -1,3 +1,5 @@
+import { QuestionResponseSummary } from "./QuestionAnswerValue";
+import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { Link } from "@/lib/router";
@@ -7,6 +9,7 @@ import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactRow, ArtifactRowGroup, inlineRowStyle, subjectFromAttachmentRef } from "@/components/artifacts/v1";
 import { isTextAttachment } from "@/lib/issue-attachments";
 import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { isVideoLikeOutput } from "@/lib/issue-output";
 import { AgentAvatar, type AvatarAgent } from "../AgentAvatar";
 import { Identity } from "../Identity";
@@ -19,6 +22,7 @@ import { agentRouteRef, cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { chatReplayContent } from "@/lib/analytics/privacy";
 import {
   ImageGalleryModal,
   type GalleryMediaItem,
@@ -53,6 +57,8 @@ import { safeNavigableUrl } from "@/lib/safe-url";
 
 interface TaskChatBubbleProps {
   item: TaskChatMessageItem;
+  /** The text on screen is not whole yet (it is still typing), so replays mask it. */
+  replayPartial?: boolean;
   /** Requeues a blocked task after a no-live-execution-path recovery notice. */
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
   tryAgainNoLiveExecutionPathPending?: boolean;
@@ -153,13 +159,17 @@ function uniqueAttachmentRefs(refs: AttachmentRef[]): AttachmentRef[] {
   );
 }
 
-export function TaskChatMessageBody({ item, text = item.text, testId, onImageClick, children }: {
+export function TaskChatMessageBody({ item, text = item.text, testId, onImageClick, replayPartial = false, children }: {
   item: TaskChatMessageItem;
   text?: string;
+  /** The text on screen is not whole yet, so replays mask it (see `chatReplayContent`). */
+  replayPartial?: boolean;
   testId?: string;
   onImageClick?: (src: string) => void;
   children?: ReactNode;
 }) {
+  const questions = item.questionReceipt && questionSetForInteraction(item.questionReceipt);
+  const response = item.questionReceipt && questions && questionResponseForInteraction(item.questionReceipt, questions);
   const human = item.author === "human";
   const ownMessage = human && item.isCurrentUser === true;
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
@@ -176,10 +186,14 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
           : "w-full bg-transparent px-1 text-foreground",
       )}
     >
-      <MarkdownBody className={ownMessage ? "paperclip-markdown-on-accent" : undefined}
-        softBreaks linkIssueReferences onImageClick={onImageClick}>
+      {questions && response ? <div data-testid="question-answer-receipt" className="grid gap-2">
+        <p>Answered questions</p>
+        <QuestionResponseSummary onAccent={ownMessage} questionSet={questions} response={response} />
+      </div> : <MarkdownBody className={ownMessage ? "paperclip-markdown-on-accent" : undefined}
+        softBreaks linkIssueReferences onImageClick={onImageClick}
+        replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
         {text}
-      </MarkdownBody>
+      </MarkdownBody>}
       {children}
     </div>
   );
@@ -199,6 +213,7 @@ function TaskChatBubbleContent({
   attachments = [],
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
+  replayPartial = false,
 }: TaskChatBubbleProps) {
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
@@ -258,8 +273,8 @@ function TaskChatBubbleContent({
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
   const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    extractAttachmentRefs(item.text);
-  const embeddedImageRefs = extractImageRefs(bodyWithoutAttachmentLinks);
+    item.questionReceipt ? { refs: [], text: item.text } : extractAttachmentRefs(item.text);
+  const embeddedImageRefs = item.questionReceipt ? [] : extractImageRefs(bodyWithoutAttachmentLinks);
   const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
@@ -331,7 +346,7 @@ function TaskChatBubbleContent({
         />
       ) : null}
       {bodyText.length > 0 ? (
-        <TaskChatMessageBody item={item} text={bodyText} onImageClick={openImage}>
+        <TaskChatMessageBody item={item} text={bodyText} onImageClick={openImage} replayPartial={replayPartial}>
           <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </TaskChatMessageBody>
@@ -352,22 +367,27 @@ function TaskChatBubbleContent({
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {imageRefs
               .slice(0, imageRefs.length > 4 ? 3 : 4)
-              .map((ref, index) => (
-                <button
-                  key={ref.url}
-                  type="button"
-                  className="group aspect-video min-w-0 overflow-hidden rounded-md bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label={`Open ${ref.name || `image ${index + 1}`}`}
-                  onClick={() => openImage(ref.url)}
-                >
-                  <img
-                    src={ref.openPath ?? ref.url}
-                    alt={ref.name}
-                    loading="lazy"
-                    className="h-full w-full object-cover transition-transform group-hover:scale-(--s-1_02)"
-                  />
-                </button>
-              ))}
+              .map((ref, index) => {
+                const rawPreviewSrc = ref.openPath ?? ref.url;
+                const previewSrc = withArtifactThumbnailSize(rawPreviewSrc, 512) ?? rawPreviewSrc;
+                return (
+                  <button
+                    key={ref.url}
+                    type="button"
+                    className="group aspect-video min-w-0 overflow-hidden rounded-md bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    aria-label={`Open ${ref.name || `image ${index + 1}`}`}
+                    onClick={() => openImage(ref.url)}
+                  >
+                    <img
+                      src={previewSrc}
+                      alt={ref.name}
+                      loading="lazy"
+                      decoding="async"
+                      className="h-full w-full object-cover transition-transform group-hover:scale-(--s-1_02)"
+                    />
+                  </button>
+                );
+              })}
             {imageRefs.length > 4 ? (
               <button
                 type="button"
@@ -457,7 +477,7 @@ function TaskChatBubbleContent({
       ) : null}
       {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
       {item.optimistic ? (
-        <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
+        <span className="flex min-h-7 items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{item.optimistic === "queued" ? "Queued" : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
