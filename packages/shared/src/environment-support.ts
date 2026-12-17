@@ -87,6 +87,7 @@ const REMOTE_MANAGED_ADAPTERS = new Set<AgentAdapterType>([
   "kimi_local",
   "opencode_local",
   "pi_local",
+  "process",
 ]);
 
 export function adapterSupportsRemoteManagedEnvironments(adapterType: string): boolean {

@@ -175,3 +175,15 @@ index 9a1f8859a..ef667639e 100644
        return kubernetes.id;
      }
      if (environmentId) return environmentId;
+diff --git a/packages/shared/src/environment-support.ts b/packages/shared/src/environment-support.ts
+index af4c24d4b..ce097e35e 100644
+--- a/packages/shared/src/environment-support.ts
++++ b/packages/shared/src/environment-support.ts
+@@ -87,6 +87,7 @@ const REMOTE_MANAGED_ADAPTERS = new Set<AgentAdapterType>([
+   "kimi_local",
+   "opencode_local",
+   "pi_local",
++  "process",
+ ]);
+ 
+ export function adapterSupportsRemoteManagedEnvironments(adapterType: string): boolean {

@@ -1,6 +1,8 @@
 FROM ghcr.io/paperclipai/paperclip:2026.1214.0
 COPY server-release.patch /tmp/paperclip-server-release.patch
 RUN cd /app && git apply --no-index /tmp/paperclip-server-release.patch && \
+    node_modules/esbuild/bin/esbuild packages/shared/src/environment-support.ts \
+    --platform=node --format=esm --sourcemap --outfile=packages/shared/dist/environment-support.js && \
     cd /app/server && ../node_modules/esbuild/bin/esbuild \
     src/services/agent-environment-test.ts src/adapters/process/execute.ts src/adapters/process/test.ts \
     --platform=node --format=esm --sourcemap --outbase=src --outdir=dist && \

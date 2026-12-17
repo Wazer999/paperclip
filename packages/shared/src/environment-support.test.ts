@@ -11,6 +11,10 @@ import {
 } from "./environment-support.js";
 
 describe("isSandboxProviderSupportedForAdapter", () => {
+  it("allows Process adapters to execute through SSH and sandbox targets", () => {
+    expect(supportedEnvironmentDriversForAdapter("process")).toEqual(["local", "ssh", "sandbox"]);
+  });
+
   it("treats Paperclip Runner as a remote-managed adapter", () => {
     expect(adapterSupportsRemoteManagedEnvironments("paperclip_runner")).toBe(true);
     expect(supportedEnvironmentDriversForAdapter("paperclip_runner")).toEqual([
