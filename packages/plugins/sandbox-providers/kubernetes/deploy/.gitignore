@@ -2,7 +2,5 @@
 /bundle/
 /driver/
 /plugin.js
-/agent-environment-test.ts
-/process/
 /*.config
 /*.log

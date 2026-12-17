@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run from a release checkout on Linux with pnpm dependencies installed.
+# Run from the feature checkout on Linux with pnpm dependencies installed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$(cd ../../../.. && pwd)
@@ -15,6 +15,3 @@ node "$root/node_modules/esbuild/bin/esbuild" src/plugin.ts src/manifest.ts depl
 cp dist/src/manifest.js dist/deploy/worker.js deploy/bundle/dist/
 cp package.json deploy/bundle/
 cp dist/src/plugin.js deploy/
-cp "$root/server/src/services/agent-environment-test.ts" deploy/
-mkdir -p deploy/process
-cp "$root/server/src/adapters/process/"{execute,test}.ts deploy/process/

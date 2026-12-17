@@ -12,7 +12,7 @@ cd packages/plugins/sandbox-providers/kubernetes/deploy
 bash build.sh
 ```
 
-Transfer the resulting deploy directory including bundle and the generated server source file to a fresh root-owned /opt/pc-runtime. Exclude .env, driver and any *.config files. Keep the parent directory root-owned. Do not copy Git credentials into the deployment.
+Transfer the resulting deploy directory including bundle and server-release.patch to a fresh root-owned /opt/pc-runtime. Exclude .env, driver and any *.config files. Keep the parent directory root-owned. Do not copy Git credentials into the deployment.
 
 ```bash
 cd /opt/pc-runtime

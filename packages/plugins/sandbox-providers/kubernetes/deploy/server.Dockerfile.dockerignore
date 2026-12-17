@@ -1,5 +1,3 @@
 *
-!agent-environment-test.ts
-!process/
-!process/*.ts
+!server-release.patch
 !server.Dockerfile
