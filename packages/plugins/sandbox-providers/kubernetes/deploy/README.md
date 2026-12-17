@@ -47,9 +47,12 @@ RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@0.74.0
 USER 1000:1000
 EOF
 sudo docker save localhost/pc-pi:1 | sudo k3s ctr images import -
+sudo k3s ctr images label localhost/pc-pi:1 io.cri-containerd.pinned=pinned
 ```
 
 Configure the provider and use the board's lifecycle retry after provisioning. Forced placement selects Kubernetes automatically. The image must provide each selected local harness and its native dependencies. The release includes local Codex, Claude, Gemini, Grok, Hermes, Kimi, OpenCode, Pi and Cursor execution paths, alongside Process, Paperclip Runner and service adapters. One company consumes one image in this profile. An optional adapters registry can constrain the supported types. Supply complete entries including runtimeImage. Gateway and cloud adapters keep their existing service protocols.
+
+Pin the active locally imported image so kubelet can reclaim unused images without losing the runtime for future pods. After changing images, wait for the old pods to finish before clearing the old image label with k3s ctr images label OLD_IMAGE io.cri-containerd.pinned-.
 
 ## Storage, security and verification
 

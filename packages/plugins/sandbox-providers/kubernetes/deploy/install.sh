@@ -34,6 +34,7 @@ kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/downl
 kubectl -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=300s
 docker build --build-arg EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" -t localhost/pc-agent:1 - < Dockerfile
 docker save localhost/pc-agent:1 | k3s ctr images import -
+k3s ctr images label localhost/pc-agent:1 io.cri-containerd.pinned=pinned
 umask 077
 if [[ ! -e .env ]]; then
   for key in DB_PASSWORD BETTER_AUTH_SECRET ACTION_SECRET; do
