@@ -1079,7 +1079,8 @@ describe("run_paperclip_script sandbox runtime", () => {
 
       // 2c. Early return keeps the deadline active while draining an admitted call.
       let earlyTimeoutAborted = false;
-      const admitted = Promise.withResolvers<void>();
+      let signalAdmission!: () => void;
+      const admitted = new Promise<void>((resolve) => { signalAdmission = resolve; });
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         const earlyTimeout = executePaperclipScript({
@@ -1100,7 +1101,7 @@ describe("run_paperclip_script sandbox runtime", () => {
                 earlyTimeoutAborted = true;
                 resolve();
               }, { once: true });
-              admitted.resolve();
+              signalAdmission();
             });
             return { ok: true };
           },
@@ -1108,7 +1109,7 @@ describe("run_paperclip_script sandbox runtime", () => {
         // The assertion concerns a dispatched call. Stop the test clock
         // during subprocess startup so runner load cannot consume its budget.
         await Promise.race([
-          admitted.promise,
+          admitted,
           earlyTimeout.then(() => { throw new Error("Script exited before dispatch"); }),
         ]);
         await vi.advanceTimersByTimeAsync(100);
