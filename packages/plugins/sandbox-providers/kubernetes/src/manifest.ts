@@ -30,12 +30,12 @@ const manifest: PaperclipPluginManifestV1 = {
             type: "object",
             description: "User namespace runtime with dynamically provisioned quota-backed volumes.",
             properties: {
-              image: { type: "string" },
+              image: { type: "string", description: "Legacy single runtime image, used only without an adapter registry." },
+              restorePackages: { type: "boolean", default: false, description: "Restore APT packages using a compatible self-hosted runtime image." },
               personalMiB: { type: "integer", minimum: 64, maximum: 99999, default: 2048 },
               companyMiB: { type: "integer", minimum: 64, maximum: 99999 },
               workspaceMiB: { type: "integer", minimum: 64, maximum: 99999 },
             },
-            required: ["image"],
           },
           defaultResources: { type: "object" },
           inCluster: {

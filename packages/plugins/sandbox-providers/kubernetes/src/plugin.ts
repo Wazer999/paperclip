@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { provisionSelfHostedStorage, resolveStorage } from "./self-hosted.js";
+import { provisionSelfHostedStorage, resolveStorage, selfHostedEgressFqdns } from "./self-hosted.js";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
   PluginEnvironmentAcquireLeaseParams,
@@ -174,7 +174,7 @@ async function resolveSyncPodExec(
 
   // Ensure the Sandbox pod is Ready (wait only the first time for this lease),
   // then resolve the pod name — mirrors the onEnvironmentExecute resolution.
-  if (!readySandboxesByLease.has(lease.providerLeaseId)) {
+  if (lease.metadata?.restorePackages === true || !readySandboxesByLease.has(lease.providerLeaseId)) {
     await sandboxCrOrchestrator.waitForCompletion(clients, namespace, lease.providerLeaseId, {
       timeoutMs,
       pollMs: 2000,
@@ -223,6 +223,19 @@ const plugin = definePlugin({
     }
     const warnings: string[] = [];
     const cfg = parsed.data;
+    if (cfg.selfHosted) {
+      try {
+        const enabled = cfg.adapters?.filter((entry) => entry.enabled);
+        if (enabled?.length === 0) throw new Error("Enable at least one self-hosted adapter");
+        selfHostedEgressFqdns(cfg.egressAllowFqdns);
+        for (const entry of enabled ?? []) {
+          selfHostedEgressFqdns(getAdapterDefaults(entry.adapterType, [entry]).allowFqdns);
+        }
+      } catch (error) {
+        return { ok: false, errors: [error instanceof Error ? error.message : String(error)] };
+      }
+      return { ok: true, normalizedConfig: cfg as Record<string, unknown> };
+    }
     const adapterDefaults = getAdapterDefaults(cfg.adapterType, cfg.adapters);
     const totalFqdns = [...adapterDefaults.allowFqdns, ...cfg.egressAllowFqdns];
     if (cfg.egressMode === "standard" && totalFqdns.length > 0) {
@@ -313,12 +326,16 @@ const plugin = definePlugin({
     // Emit a runtime warning if FQDNs are configured but egressMode=standard
     // cannot enforce them. Mirrors the validateConfig warning so operators see
     // it in paperclip-server logs even if they missed the validation step.
-    // A self-hosted image supplies its own binaries and receives neither the
-    // stock image nor its credentials. An explicit registry still limits types.
+    const legacyImage = config.selfHosted && !config.adapters ? config.selfHosted.image : undefined;
+    if (config.selfHosted && config.adapters &&
+        !config.adapters.some((entry) => entry.adapterType === effectiveAdapterType && entry.enabled)) {
+      throw new Error(`Adapter "${effectiveAdapterType}" is not enabled in the self-hosted adapter registry`);
+    }
     const adapterDefaults = getAdapterDefaults(
-      config.selfHosted && !config.adapters ? config.adapterType : effectiveAdapterType,
+      legacyImage ? config.adapterType : effectiveAdapterType,
       config.adapters,
     );
+    const image = resolveImage({ imageOverride: null }, legacyImage ? { runtimeImage: legacyImage } : adapterDefaults, config);
     const totalFqdnsForWarn = [...adapterDefaults.allowFqdns, ...config.egressAllowFqdns];
     if (config.egressMode === "standard" && totalFqdnsForWarn.length > 0) {
       if (config.egressAllowCidrs.length === 0) {
@@ -341,7 +358,13 @@ const plugin = definePlugin({
     // Ensure the tenant and network policies before creating the workload.
 
     const storage = config.selfHosted && resolveStorage(config.selfHosted, params.agentId, params.executionWorkspaceId);
-    const scopedNetworkEgress = parseScopedNetworkEgressGrant(params.executionWorkspaceSettings);
+    const taskEgress = parseScopedNetworkEgressGrant(params.executionWorkspaceSettings);
+    const scopedNetworkEgress = storage ? {
+      allowFqdns: selfHostedEgressFqdns([
+        ...config.egressAllowFqdns, ...(legacyImage ? [] : adapterDefaults.allowFqdns),
+      ]),
+      allowCidrs: [],
+    } : taskEgress;
     const requestedDeadline = params.requestedExpiresAt == null
       ? Infinity : Date.parse(params.requestedExpiresAt);
     const deadline = Math.min(requestedDeadline, Date.now() + config.podActivityDeadlineSec * 1000);
@@ -349,7 +372,7 @@ const plugin = definePlugin({
       throw new Error("Self-hosted sandbox deadline must be valid and in the future");
     }
     if (storage) {
-      if (scopedNetworkEgress.allowCidrs.length || scopedNetworkEgress.allowFqdns.length) {
+      if (taskEgress.allowCidrs.length || taskEgress.allowFqdns.length) {
         throw new Error("Self-hosted egress is granted by the cluster administrator only");
       }
       await provisionSelfHostedStorage(clients, namespace, params.companyId, storage, Math.min(
@@ -377,11 +400,8 @@ const plugin = definePlugin({
       adapterType: effectiveAdapterType,
     });
 
-    const image = config.selfHosted?.image ?? resolveImage(
-      { imageOverride: null },
-      adapterDefaults,
-      { imageAllowList: config.imageAllowList, imageRegistry: config.imageRegistry },
-    );
+    if (storage) labels["paperclip.io/sandbox-name"] = jobName;
+    const restorePackages = config.selfHosted?.restorePackages;
 
     // Pick the orchestrator and build the appropriate manifest based on backend.
     const isSandboxCrBackend = config.backend === "sandbox-cr";
@@ -392,6 +412,7 @@ const plugin = definePlugin({
           namespace,
           sandboxName: jobName,
           storage,
+          restorePackages,
           shutdownTime,
           adapterType: effectiveAdapterType,
           image,
@@ -417,6 +438,8 @@ const plugin = definePlugin({
           imagePullSecrets: config.imagePullSecrets,
         });
 
+    // The workload needs the per-run Secret to start. Publish the scoped
+    // policy before that Secret so initial package restoration also uses it.
     const { uid: ownerUid } = await orchestrator.claim(clients, namespace, manifest);
     const scopedNetworkPolicyName = await createScopedNetworkEgressPolicyOrReleaseWorkload(
       {
@@ -434,6 +457,7 @@ const plugin = definePlugin({
           blockOwnerDeletion: false,
         },
         grant: scopedNetworkEgress,
+        selfHosted: Boolean(storage),
       },
       () => orchestrator.release(clients, namespace, jobName),
     );
@@ -443,7 +467,7 @@ const plugin = definePlugin({
     // Never inherit the control plane's provider credentials in personal pods.
     const adapterEnv: Record<string, string> = storage ? {} : buildAdapterEnv(adapterDefaults);
     adapterEnv.PAPERCLIP_NETWORK_EGRESS_POLICY = "kubernetes-default-deny";
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_GRANT_PATH = NETWORK_EGRESS_GRANT_PATH;
+    if (!storage) adapterEnv.PAPERCLIP_NETWORK_EGRESS_GRANT_PATH = NETWORK_EGRESS_GRANT_PATH;
     adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_FQDNS = scopedNetworkEgress.allowFqdns.join(",");
     adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_CIDRS = scopedNetworkEgress.allowCidrs.join(",");
     const bootstrapToken = generateBootstrapToken();
@@ -470,6 +494,7 @@ const plugin = definePlugin({
     const leaseMetadata: KubernetesLeaseMetadata = {
       // Projectless runs can transfer harness assets before realizing a workspace.
       ...(storage ? { remoteCwd: "/workspace" } : {}),
+      ...(restorePackages ? { restorePackages: true } : {}),
       namespace,
       jobName,
       podName,
@@ -555,6 +580,7 @@ const plugin = definePlugin({
       secretName,
       phase: check.phase,
       backend: leaseBackend,
+      ...(params.leaseMetadata?.restorePackages === true ? { restorePackages: true } : {}),
       scopedNetworkPolicyName:
         typeof params.leaseMetadata?.scopedNetworkPolicyName === "string"
           ? params.leaseMetadata.scopedNetworkPolicyName
@@ -733,7 +759,7 @@ const plugin = definePlugin({
       // Skip the readiness poll if we've already observed this Sandbox CR
       // reaching Ready during this worker's lifetime. See readySandboxesByLease
       // declaration for rationale.
-      const podAlreadyKnownReady = readySandboxesByLease.has(lease.providerLeaseId);
+      const podAlreadyKnownReady = lease.metadata?.restorePackages !== true && readySandboxesByLease.has(lease.providerLeaseId);
 
       // The caller's timeout is a budget for the WHOLE execute call: readiness
       // wait + exec must share it, or the first exec on a fresh lease could
@@ -932,7 +958,7 @@ const plugin = definePlugin({
           exitCode: null,
           timedOut: true,
           stdout: "",
-          stderr: appendNetworkEgressDenyHint(err instanceof Error ? err.message : String(err), scopedNetworkEgress),
+          stderr: appendNetworkEgressDenyHint(err instanceof Error ? err.message : String(err), scopedNetworkEgress, Boolean(config.selfHosted)),
           metadata: {
             provider: "kubernetes",
             backend: "sandbox-cr",
@@ -947,7 +973,7 @@ const plugin = definePlugin({
         exitCode: execResult.exitCode,
         timedOut: false,
         stdout: execResult.stdout,
-        stderr: appendNetworkEgressDenyHint(execResult.stderr, scopedNetworkEgress),
+        stderr: appendNetworkEgressDenyHint(execResult.stderr, scopedNetworkEgress, Boolean(config.selfHosted)),
         metadata: {
           provider: "kubernetes",
           backend: "sandbox-cr",

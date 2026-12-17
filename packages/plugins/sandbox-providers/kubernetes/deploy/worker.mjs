@@ -16,6 +16,8 @@ for (const [name, hook] of Object.entries(plugin.definition)) {
       defaultResources: profile.defaultResources,
       podActivityDeadlineSec: profile.podActivityDeadlineSec,
       adapters: profile.adapters,
+      egressAllowFqdns: profile.egressAllowFqdns,
+      imagePullSecrets: profile.imagePullSecrets,
       inCluster: name === "onEnvironmentValidateConfig",
     };
     if (!config.selfHosted) throw new Error("Missing self-hosted runtime profile");

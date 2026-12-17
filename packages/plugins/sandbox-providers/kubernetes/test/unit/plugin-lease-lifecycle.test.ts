@@ -44,6 +44,90 @@ beforeEach(() => {
 });
 
 describe("self-hosted leases", () => {
+  const companyId = "00000000-0000-4000-8000-000000000001";
+  const adapterConfig = {
+    ...CONFIG, egressMode: "cilium",
+    selfHosted: { image: "localhost/old:1", restorePackages: true },
+    adapters: [
+      { adapterType: "pi_local", runtimeImage: "localhost/pi:2", allowFqdns: ["deb.debian.org"] },
+      { adapterType: "codex_local", runtimeImage: "localhost/codex:2", allowFqdns: ["api.openai.com"] },
+      { adapterType: "claude_local", runtimeImage: "localhost/claude:2", enabled: false },
+    ],
+  };
+  const acquire = plugin.definition.onEnvironmentAcquireLease!;
+
+  it("validates a curated registry without requiring the built-in default adapter", async () => {
+    const validate = plugin.definition.onEnvironmentValidateConfig!;
+    const params = { driverKey: "kubernetes", companyId, environmentId: "env-1" };
+    await expect(validate({ ...params, config: adapterConfig })).resolves.toMatchObject({ ok: true });
+    await expect(validate({
+      ...params, config: { ...adapterConfig, egressAllowFqdns: ["*.example.org"] },
+    })).resolves.toMatchObject({ ok: false, errors: ["Self-hosted egress requires exact DNS names"] });
+  });
+
+  it("uses the registered image and administrator egress independently for concurrent agents", async () => {
+    const createCustom = vi.fn().mockResolvedValue({ metadata: { uid: "sandbox-uid" } });
+    const createSecret = vi.fn();
+    h.clients = {
+      custom: {
+        createNamespacedCustomObject: createCustom,
+        getNamespacedCustomObject: vi.fn().mockResolvedValue(readySandboxCr("agent-pod")),
+      },
+      core: {
+        readNamespace: vi.fn().mockResolvedValue({
+          metadata: { labels: { "paperclip.io/company-id": companyId, "paperclip.io/runtime": "userns" } },
+        }),
+        createNamespacedSecret: createSecret,
+        readNamespacedPersistentVolumeClaim: vi.fn().mockResolvedValue({
+          spec: { storageClassName: "", resources: { requests: { storage: "2Gi" } } },
+          status: { phase: "Bound", capacity: { storage: "2Gi" } },
+        }),
+      },
+      networking: { readNamespacedNetworkPolicy: vi.fn() },
+    };
+    const entries = adapterConfig.adapters.slice(0, 2);
+    const leases = await Promise.all(entries.map(({ adapterType }, i) => acquire({
+      driverKey: "kubernetes", companyId, environmentId: "env-1", runId: `run-${i}`,
+      agentId: `00000000-0000-4000-8000-00000000000${i + 2}`,
+      adapterType, config: adapterConfig,
+    })));
+
+    for (const [i, lease] of leases.entries()) {
+      const { runtimeImage, allowFqdns } = entries[i]!;
+      const claimIndex = createCustom.mock.calls.findIndex(([call]) => call.body.metadata.name === lease.providerLeaseId);
+      const policyIndex = createCustom.mock.calls.findIndex(([call]) => call.body.metadata.name === `${lease.providerLeaseId}-egress`);
+      expect(createCustom.mock.calls[claimIndex]?.[0].body).toMatchObject({
+        spec: { podTemplate: { spec: { hostUsers: false, automountServiceAccountToken: false, containers: [{
+          image: runtimeImage, readinessProbe: expect.anything(),
+          volumeMounts: expect.arrayContaining([{ name: "personal", mountPath: "/var/lib/paperclip-packages", subPath: "packages" }]),
+        }] } } },
+      });
+      const dns = allowFqdns!.map((matchName) => ({ matchName }));
+      expect(createCustom.mock.calls[policyIndex]?.[0].body).toMatchObject({
+        spec: {
+          endpointSelector: { matchLabels: { "paperclip.io/sandbox-name": lease.providerLeaseId } },
+          egress: [{ toPorts: [{ rules: { dns } }] }, { toFQDNs: dns }],
+        },
+      });
+      const secretIndex = createSecret.mock.calls.findIndex(([call]) => call.body.metadata.name === `${lease.providerLeaseId}-env`);
+      expect(createCustom.mock.invocationCallOrder[policyIndex]).toBeLessThan(createSecret.mock.invocationCallOrder[secretIndex]!);
+    }
+  });
+
+  it("rejects unlisted or disabled adapters and task-supplied egress before provisioning", async () => {
+    const base = {
+      driverKey: "kubernetes", companyId, environmentId: "env-1", runId: "run-1", config: adapterConfig,
+      agentId: "00000000-0000-4000-8000-000000000002",
+    };
+    for (const adapterType of ["claude_local", "process"]) {
+      await expect(acquire({ ...base, adapterType })).rejects.toThrow("not enabled");
+    }
+    await expect(acquire({
+      ...base, adapterType: "pi_local",
+      executionWorkspaceSettings: { networkEgress: { allowFqdns: ["example.org"] } },
+    })).rejects.toThrow("cluster administrator only");
+  });
+
   it("exports the mounted workspace for native transfers before workspace realization", async () => {
     const agentId = "00000000-0000-4000-8000-000000000001";
     const createClaim = vi.fn();

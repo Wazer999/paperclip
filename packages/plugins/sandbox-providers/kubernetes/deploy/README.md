@@ -36,24 +36,36 @@ sudo systemctl status pc-quota-volumes.service pc-driver-refresh.timer
 
 Create or hire agents through Paperclip. The existing hiring permission and board approval settings still govern who can hire. On first allocation the plugin uses the saved agent ID from Paperclip, applies network policy, requests PVCs, waits for them to bind and creates the Sandbox. No host step is required per agent. A probe that needs storage must use a saved agent.
 
-Set the image and quotas under selfHosted in the root-owned driver/profile.json file. personalMiB defaults to 2048. Set companyMiB to give the company's agents a shared volume at /shared/company. Set workspaceMiB to give agents executing in the same assigned Paperclip execution workspace a shared volume at /shared/team. Both shared mounts are optional and have independent quotas. A run without an assigned execution workspace cannot receive that workspace's volume.
+Set the quotas under selfHosted in the root-owned driver/profile.json file. personalMiB defaults to 2048. Set companyMiB to give the company's agents a shared volume at /shared/company. Set workspaceMiB to give agents executing in the same assigned Paperclip execution workspace a shared volume at /shared/team. Both shared mounts are optional and have independent quotas. A run without an assigned execution workspace cannot receive that workspace's volume.
 
 The systemd service watches PVCs in the configured namespace and binds Retain local PVs backed by preallocated ext4 files. It only accepts the configured claim name and size conventions. The timer rotates a 24-hour driver token every eight hours. Run configure-company.sh again after a node IP change. Protect .env, driver, Docker volumes, /var/lib/pc-volumes and the K3s datastore. The worker's scoped identity can create workloads and exec in its namespace. Agent pods have no Kubernetes credential.
 
-The base image supplies Node, sudo, git and tini. Install the selected harness in a derived image, import it with docker save piped to k3s ctr images import and set selfHosted.image in driver/profile.json to its versioned tag. Use the same architecture as the node. For example, for the release's Pi adapter:
+The base image supplies Node, sudo, git and tini. Build each required harness as a small derived image on the shared base. Import the images into K3s and register each image under its Paperclip adapter type in driver/profile.json. Use the same architecture as the node. For example, for the release's Pi adapter:
 
 ```bash
-sudo docker build -t localhost/pc-pi:1 - <<'EOF'
-FROM localhost/pc-agent:1
+sudo docker build -t localhost/pc-pi:2 - <<'EOF'
+FROM localhost/pc-agent:2
 USER root
 RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@0.74.0
 USER 1000:1000
 EOF
-sudo docker save localhost/pc-pi:1 | sudo k3s ctr images import -
-sudo k3s ctr images label localhost/pc-pi:1 io.cri-containerd.pinned=pinned
+sudo docker save localhost/pc-pi:2 | sudo k3s ctr images import -
+sudo k3s ctr images label localhost/pc-pi:2 io.cri-containerd.pinned=pinned
 ```
 
-Configure the provider and use the board's lifecycle retry after provisioning. Forced placement selects Kubernetes automatically. The image must provide each selected local harness and its native dependencies. The release includes local Codex, Claude, Gemini, Grok, Hermes, Kimi, OpenCode, Pi and Cursor execution paths, alongside Process, Paperclip Runner and service adapters. One company consumes one image in this profile. An optional adapters registry can constrain the supported types. Supply complete entries including runtimeImage. Gateway and cloud adapters keep their existing service protocols.
+The installer registers the base image for Process. Add entries for each supported harness you install. The plugin selects the image from the saved agent's adapter type. An absent or disabled adapter fails allocation. Gateway and cloud adapters keep their service protocols. Configure the provider and use the board's lifecycle retry after provisioning.
+
+```json
+{
+  "selfHosted": { "restorePackages": true, "personalMiB": 2048 },
+  "adapters": [
+    { "adapterType": "process", "runtimeImage": "localhost/pc-agent:2" },
+    { "adapterType": "pi_local", "runtimeImage": "localhost/pc-pi:2", "allowFqdns": ["deb.debian.org"] }
+  ]
+}
+```
+
+Add exact DNS names to the adapter's allowFqdns for DNS resolution through cluster DNS and HTTPS egress. Use the top-level egressAllowFqdns for names that every supported adapter needs. Changes apply when the next sandbox is allocated. Set imagePullSecrets to pre-created namespace secrets when a private registry is needed. The provider does not forward control-plane credentials to agent pods.
 
 Pin the active locally imported image so kubelet can reclaim unused images without losing the runtime for future pods. After changing images, wait for the old pods to finish before clearing the old image label with k3s ctr images label OLD_IMAGE io.cri-containerd.pinned-.
 
@@ -63,8 +75,8 @@ Paperclip normally deletes the Sandbox after a release. The controller also expi
 
 - The namespace uses baseline admission and restricted auditing. The Sandbox template uses hostUsers false, UID 1000, RuntimeDefault seccomp, no service account token, a writable container layer and scoped sudo. Check /proc/self/uid_map before enabling work. Stop if namespace root maps to host UID 0.
 - Personal ext4 filesystems back /home/paperclip, /workspace and /opt/agent-tools. Each shared filesystem has its own cap. The files are preallocated on disk. Set sizes before first use. Never delete or recreate a volume to resize it. Retain the fstab entries. Back up while quiescent.
-- Put user tools under /opt/agent-tools/bin or ~/.local/bin. Changes to /etc, apt installs, /tmp and other container paths disappear on replacement. Put required packages in EXTRA_PACKAGES at build time and add system configuration to the Dockerfile. Rebuild under a new image tag before switching the profile. There is no automatic replay of arbitrary apt operations.
+- Put user tools under /opt/agent-tools/bin or ~/.local/bin. With restorePackages enabled and images derived from pc-agent:2, successful APT install and removal transactions update the personal volume's package list. The next Pod installs the missing packages from its configured repositories before it becomes Ready. Allow the corresponding HTTPS mirror names in the profile. If restoration fails, Paperclip surfaces the failure and the Pod logs contain APT diagnostics. The list records package names. Image packages use the image defaults, and package versions, modified system files, local .deb files and changes made directly with dpkg are outside this mechanism.
 - defaultResources.limits at the top level of driver/profile.json controls cpu, memory and ephemeral-storage. Defaults are 1, 1Gi and 1Gi. Kubelet enforces ephemeral storage through eviction. Only the ext4 volumes produce synchronous ENOSPC. The 15% node reserve is a provisioning and eviction threshold. Monitor df -h, kubectl describe node and docker system df. Docker logs rotate and kubelet collects unused images. Never prune volumes.
-- The baseline policy denies other ingress and egress and permits the node's TCP 3100 callback. Operators can use packages.sh for a selected agent to permit DNS for deb.debian.org and HTTPS to resolved IPs. FQDN policy is IP based and shared CDN IPs can serve other names. For provider or MCP access use a dedicated restricted endpoint. Never grant a general-purpose proxy. Provider credentials and provider egress are not provisioned by this installer.
-- check.mjs is a direct plugin smoke test for disposable identities. Run it beside plugin.js with a temporary kubeconfig from access.sh and the company profile as profile.json. Enable both shared volumes, then run node check.mjs COMPANY_UUID AGENT_UUID WORKSPACE_UUID SECOND_AGENT_UUID. TEST_EMPTY_VOLUME=1 exercises ENOSPC on a disposable personal quota of at most 256 MiB. TEST_APT=1 requires packages.sh for the first identity. Use the same quota settings as the host provisioner.
-- To migrate an earlier draft deployment, keep the current PVCs and fstab. Remove the old selfHosted.agents map from the profile and set the matching sizes before running configure-company.sh. Existing personal and company claims keep their names. Old manually named team volumes are retained and can be copied into the relevant execution workspace by an administrator. The provisioner does not reclaim data from deleted claims.
+- The baseline policy denies ingress and permits egress only to the node's TCP 3100 callback and the administrator-configured names. Cilium resolves those names to IPs. A shared CDN IP can serve multiple domains. For provider or MCP access use a dedicated restricted endpoint. Never grant a general-purpose proxy. Agents cannot add task-scoped egress grants to this profile.
+- check.mjs is a direct plugin smoke test for disposable identities. Run it beside plugin.js with a temporary kubeconfig from access.sh and the company profile as profile.json. Enable both shared volumes, then run node check.mjs COMPANY_UUID AGENT_UUID WORKSPACE_UUID SECOND_AGENT_UUID. TEST_EMPTY_VOLUME=1 exercises ENOSPC on a disposable personal quota of at most 256 MiB. TEST_APT=1 tests install, restoration, and removal across Pod replacements on a clean volume with restorePackages enabled and deb.debian.org allowed. TEST_ADAPTER selects an adapter from the profile and defaults to process. Use the same quota settings as the host provisioner.
+- To migrate an earlier draft deployment, keep the PVCs, quota sizes and fstab. Move the image to the adapter registry and rebuild derived images using pc-agent:2 before enabling restorePackages. Older profiles without a registry continue using selfHosted.image. Retire legacy apt-<agent UUID> Cilium policies once equivalent registry grants are in place, because those policies still grant access to existing agents. Remove any obsolete selfHosted.agents map. Existing personal and company claims keep their names. Old manually named team volumes are retained and can be copied into the relevant execution workspace by an administrator.

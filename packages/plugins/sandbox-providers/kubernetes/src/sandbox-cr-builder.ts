@@ -1,3 +1,5 @@
+import { PACKAGE_RESTORE_EXIT_CODE, PACKAGE_RESTORE_READY_FILE } from "./self-hosted.js";
+
 /**
  * Builds a kubernetes-sigs/agent-sandbox Sandbox CR manifest.
  *
@@ -18,6 +20,7 @@
 
 export interface BuildSandboxCrManifestInput {
   storage?: ReturnType<typeof import("./self-hosted.js").resolveStorage>;
+  restorePackages?: boolean;
   shutdownTime?: string;
   namespace: string;
   sandboxName: string;
@@ -47,7 +50,10 @@ export function buildSandboxCrManifest(
     metadata: {
       name: input.sandboxName,
       namespace: input.namespace,
-      labels: { ...input.labels },
+      labels: {
+        ...input.labels,
+        ...(input.restorePackages ? { "paperclip.io/restore-packages": "true" } : {}),
+      },
       // No ownerReferences: paperclip-server is out-of-cluster. Release is
       // explicit delete.
     },
@@ -98,8 +104,16 @@ export function buildSandboxCrManifest(
                 "--",
                 "/bin/sh",
                 "-c",
-                "sleep infinity",
+                input.restorePackages
+                  ? `sudo -n /usr/local/bin/paperclip-apt-state restore || exit ${PACKAGE_RESTORE_EXIT_CODE}; exec sleep infinity`
+                  : "sleep infinity",
               ],
+              ...(input.restorePackages ? {
+                readinessProbe: {
+                  exec: { command: ["/usr/bin/test", "-f", PACKAGE_RESTORE_READY_FILE] },
+                  periodSeconds: 2,
+                },
+              } : {}),
               // HOME must point at a writable mount; the image's default
                // HOME=/home/node is inside the readOnly root filesystem.
                // Claude (and most agent runtimes) silently exit with code 0

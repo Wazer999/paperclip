@@ -3,16 +3,22 @@ import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 const [companyId, primary, workspace, peer] = process.argv.slice(2);
 const config = {
+  ...JSON.parse(readFileSync("profile.json", "utf8")),
   kubeconfig: readFileSync("paperclip-" + companyId + ".config", "utf8"),
   egressMode: "cilium",
-  selfHosted: JSON.parse(readFileSync("profile.json", "utf8")).selfHosted,
 };
 const driver = plugin.definition;
 const marker = randomUUID();
-for (const stage of peer ? ["write", "peer", "read"] : ["write", "read"]) {
+const testApt = process.env.TEST_APT === "1";
+const stages = peer ? ["write", "peer", "read"] : ["write", "read"];
+if (testApt) stages.push("removed");
+for (const stage of stages) {
   const agentId = stage === "peer" ? peer : primary;
   const fresh = stage === "write";
-  const params = { companyId, agentId, executionWorkspaceId: workspace, config, runId: randomUUID() };
+  const params = {
+    companyId, agentId, executionWorkspaceId: workspace, config,
+    adapterType: process.env.TEST_ADAPTER ?? "process", runId: randomUUID(),
+  };
   const lease = await driver.onEnvironmentAcquireLease(params);
   console.log("Acquired", lease.providerLeaseId);
   try {
@@ -29,7 +35,7 @@ for (const stage of peer ? ["write", "peer", "read"] : ["write", "read"]) {
       if [ "${stage}" = peer ]; then
         for d in "$HOME" /workspace /opt/agent-tools; do test ! -e "$d/.${marker}"; done
         for d in /shared/team /shared/company; do grep -q ${marker} "$d/.${marker}"; done
-      else
+      elif [ "${stage}" != removed ]; then
       for d in "$HOME" /workspace /opt/agent-tools /shared/team /shared/company; do
         ${fresh ? 'echo ' + marker + ' > "$d/.' + marker + '"' : 'grep -q ' + marker + ' "$d/.' + marker + '"; rm "$d/.' + marker + '"'}
       done
@@ -42,11 +48,15 @@ for (const stage of peer ? ["write", "peer", "read"] : ["write", "read"]) {
         grep -q ${marker} /workspace/.${marker}
       fi
       if timeout 3 bash -c 'exec 3<>/dev/tcp/10.43.0.1/443'; then exit 1; fi
-      if [ "${fresh && process.env.TEST_APT === "1"}" = true ]; then
+      if [ "${fresh && testApt}" = true ]; then
         sudo -n apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=10 update --error-on=any
         sudo -n apt-get install -y hello
         hello
+      elif [ "${stage === "read" && testApt}" = true ]; then
+        hello
         sudo -n apt-get remove -y hello
+      elif [ "${stage}" = removed ]; then
+        ! command -v hello
       fi
       echo verified
     `;

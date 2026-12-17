@@ -71,8 +71,13 @@ export const kubernetesProviderConfigSchema = z
   })
   .refine((cfg) => !cfg.selfHosted || (
     cfg.backend === "sandbox-cr" && cfg.egressMode === "cilium" && !cfg.companySlug &&
-    cfg.namespacePrefix === "paperclip-" && !cfg.egressAllowCidrs.length && !cfg.egressAllowFqdns.length
+    cfg.namespacePrefix === "paperclip-" && !cfg.egressAllowCidrs.length
   ), "Self-hosted agents require sandbox-cr, Cilium and per-company provisioning")
+  .refine((cfg) => !cfg.selfHosted || (cfg.adapters ? cfg.adapters.length > 0 : Boolean(cfg.selfHosted.image)),
+    "Self-hosted agents require an adapter registry or a legacy runtime image")
+  .refine((cfg) => !cfg.selfHosted || !cfg.adapters ||
+    new Set(cfg.adapters.map((entry) => entry.adapterType)).size === cfg.adapters.length,
+    "Self-hosted adapter types must be unique")
   .refine(
     (cfg) => cfg.inCluster || cfg.kubeconfig,
     {
@@ -89,6 +94,7 @@ export function parseKubernetesProviderConfig(input: unknown): KubernetesProvide
 
 export interface KubernetesLeaseMetadata {
   remoteCwd?: string;
+  restorePackages?: true;
   namespace: string;
   /** Name of the workload resource (Job name for job backend, Sandbox CR name for sandbox-cr backend). */
   jobName: string;

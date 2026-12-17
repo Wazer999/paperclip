@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { KubeClients } from "./kube-client.js";
 
 export const selfHostedSchema = z.strictObject({
-  image: z.string().min(1),
+  image: z.string().min(1).optional(),
+  restorePackages: z.boolean().default(false),
   personalMiB: z.number().int().min(64).max(99999).default(2048),
   companyMiB: z.number().int().min(64).max(99999).optional(),
   workspaceMiB: z.number().int().min(64).max(99999).optional(),
@@ -11,6 +12,18 @@ export const selfHostedSchema = z.strictObject({
 
 type SelfHostedProfile = z.input<typeof selfHostedSchema>;
 const idFormat = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const fqdnFormat = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function selfHostedEgressFqdns(hosts: string[]): string[] {
+  const domains = [...new Set(hosts.map((host) => host.trim().toLowerCase()))];
+  if (domains.some((domain) => !fqdnFormat.test(domain))) {
+    throw new Error("Self-hosted egress requires exact DNS names");
+  }
+  return domains;
+}
+
+export const PACKAGE_RESTORE_EXIT_CODE = 78;
+export const PACKAGE_RESTORE_READY_FILE = "/run/paperclip-apt/manual";
 
 export function resolveStorage(profile: SelfHostedProfile, agentId?: string, workspaceId?: string | null) {
   if (!agentId || !idFormat.test(agentId)) {
@@ -26,6 +39,9 @@ export function resolveStorage(profile: SelfHostedProfile, agentId?: string, wor
     { name: "personal", mountPath: "/workspace", subPath: "workspace" },
     { name: "personal", mountPath: "/opt/agent-tools", subPath: "tools" },
   ];
+  if (profile.restorePackages) {
+    mounts.push({ name: "personal", mountPath: "/var/lib/paperclip-packages", subPath: "packages" });
+  }
   for (const [name, claimName, sizeMiB] of [
     ["team", workspaceId && "pc-workspace-" + workspaceId, profile.workspaceMiB],
     ["company", "pc-company", profile.companyMiB],

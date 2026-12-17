@@ -213,6 +213,35 @@ describe("deleteSandboxCr", () => {
 });
 
 describe("waitForSandboxReady", () => {
+  const packageSandbox = {
+    metadata: { labels: { "paperclip.io/restore-packages": "true" } },
+    status: { phase: "Ready", podName: "agent-pod" },
+  };
+
+  it("waits for package restoration even if the controller still reports Ready", async () => {
+    const pod = (ready: boolean) => ({ status: { containerStatuses: [{ name: "agent", ready }] } });
+    const readPod = vi.fn().mockResolvedValueOnce(pod(false)).mockResolvedValueOnce(pod(true));
+    const clients = {
+      custom: { getNamespacedCustomObject: vi.fn().mockResolvedValue(packageSandbox) },
+      core: { readNamespacedPod: readPod },
+    };
+    await expect(waitForSandboxReady(clients as never, "ns", "pc-abc", {
+      timeoutMs: 500, pollMs: 1,
+    })).resolves.toMatchObject({ phase: "Running" });
+    expect(readPod).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports package restoration failure while the container is restarting", async () => {
+    const clients = {
+      custom: { getNamespacedCustomObject: vi.fn().mockResolvedValue(packageSandbox) },
+      core: { readNamespacedPod: vi.fn().mockResolvedValue({ status: { containerStatuses: [{
+        name: "agent", ready: false, lastState: { terminated: { exitCode: 78 } },
+      }] } }) },
+    };
+    await expect(waitForSandboxReady(clients as never, "ns", "pc-abc", {
+      timeoutMs: 500, pollMs: 1,
+    })).rejects.toThrow("APT package restoration failed");
+  });
   it("resolves immediately when Sandbox is already Ready", async () => {
     const get = vi.fn().mockResolvedValue(makeCr("Ready"));
     const clients = { custom: { getNamespacedCustomObject: get } };

@@ -10,7 +10,10 @@ const config = { inCluster: true, egressMode: "cilium", selfHosted: profile };
 
 describe("self-hosted runtime", () => {
   it("rejects incompatible configurations", () => {
-    for (const change of [{ backend: "job" }, { egressMode: "standard" }, { companySlug: "other" }]) {
+    for (const change of [
+      { backend: "job" }, { egressMode: "standard" }, { companySlug: "other" },
+      { adapters: [] }, { egressAllowCidrs: ["0.0.0.0/0"] },
+    ]) {
       expect(() => parseKubernetesProviderConfig({ ...config, ...change })).toThrow();
     }
   });

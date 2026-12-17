@@ -23,6 +23,7 @@
 
 import type { KubeClients } from "./kube-client.js";
 import type { SandboxOrchestrator, SandboxStatus } from "./sandbox-orchestrator.js";
+import { PACKAGE_RESTORE_EXIT_CODE } from "./self-hosted.js";
 
 const SANDBOX_GROUP = "agents.x-k8s.io";
 const SANDBOX_VERSION = "v1alpha1";
@@ -273,7 +274,23 @@ export async function waitForSandboxReady(
     const failedCondition = conditions.find((c) => c.type === "Failed" || (c.type === "Ready" && c.status === "False" && typeof c.reason === "string" && /failed/i.test(c.reason)));
     const phase = (status.phase as string) ?? "";
 
-    if (readyCondition?.status === "True" || phase === "Ready") {
+    const metadata = cr.metadata as { labels?: Record<string, string> } | undefined;
+    const restorePackages = metadata?.labels?.["paperclip.io/restore-packages"] === "true";
+    let restored = !restorePackages;
+    if (restorePackages) {
+      const podName = typeof status.podName === "string" && status.podName ? status.podName : name;
+      const pod = await clients.core.readNamespacedPod({ namespace, name: podName }).catch((error) => {
+        if ((error.code ?? error.statusCode) !== 404) throw error;
+        return null;
+      });
+      const agent = pod?.status?.containerStatuses?.find((container) => container.name === "agent");
+      restored = Boolean(agent?.ready && !pod?.metadata?.deletionTimestamp);
+      if (!restored && [agent?.state, agent?.lastState].some((state) => state?.terminated?.exitCode === PACKAGE_RESTORE_EXIT_CODE)) {
+        throw new Error(`APT package restoration failed in Sandbox ${namespace}/${name}. Check the agent container logs and the configured package repositories.`);
+      }
+    }
+
+    if (restored && (readyCondition?.status === "True" || phase === "Ready")) {
       return mapSandboxPhase(cr);
     }
     if (failedCondition?.status === "True" || phase === "Failed") {
