@@ -8,7 +8,9 @@ last=$runtime/manual
 archives=$state_dir/archives
 
 prune_archives() {
-  find "$archives" -maxdepth 1 -type f -name '*.deb' -mtime +30 -delete
+  # APT can preserve a mirror's Last-Modified timestamp. Use local inode age
+  # so a newly downloaded older Debian package is not pruned immediately.
+  find "$archives" -maxdepth 1 -type f -name '*.deb' -ctime +30 -delete
   local remaining bytes file capacity limit
   capacity=$(df -B1 --output=size -- "$state_dir" | tail -n1)
   limit=$((capacity / 4))
@@ -18,7 +20,7 @@ prune_archives() {
     (( remaining > limit )) || break
     rm -f -- "$file"
     remaining=$((remaining - bytes))
-  done < <(find "$archives" -maxdepth 1 -type f -name '*.deb' -printf '%T@ %s %p\n' | sort -n)
+  done < <(find "$archives" -maxdepth 1 -type f -name '*.deb' -printf '%C@ %s %p\n' | sort -n)
 }
 
 run_timed() {
