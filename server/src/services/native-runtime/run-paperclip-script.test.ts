@@ -1097,10 +1097,12 @@ describe("run_paperclip_script sandbox runtime", () => {
           },
           dispatchToolCall: async ({ signal }) => {
             await new Promise<void>((resolve) => {
-              signal.addEventListener("abort", () => {
+              const onAbort = () => {
                 earlyTimeoutAborted = true;
                 resolve();
-              }, { once: true });
+              };
+              if (signal.aborted) onAbort();
+              else signal.addEventListener("abort", onAbort, { once: true });
               signalAdmission();
             });
             return { ok: true };
