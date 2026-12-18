@@ -1,7 +1,7 @@
 import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 
 const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
-const PLUGIN_VERSION = "0.1.0-alpha.2";
+const PLUGIN_VERSION = "0.1.0-alpha.3";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -24,6 +24,7 @@ const manifest: PaperclipPluginManifestV1 = {
       description:
         "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr, alpha) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
       sandboxCapabilities: { reusableLeases: true },
+      creationOperationVersion: 1,
       configSchema: {
         type: "object",
         properties: {
@@ -34,8 +35,10 @@ const manifest: PaperclipPluginManifestV1 = {
               image: { type: "string", description: "Legacy single runtime image, used only without an adapter registry." },
               restorePackages: { type: "boolean", default: false, description: "Restore APT packages using a compatible self-hosted runtime image." },
               idleTimeoutSec: { type: "integer", minimum: 0, maximum: 3600, default: 900, description: "Idle time before stopping a reusable sandbox. Zero disables reuse." },
+              maxPodAgeSec: { type: "integer", minimum: 1, maximum: 604800, default: 3600, description: "Maximum age at which a Sandbox may start another run." },
               aptUpdateTimeoutSec: { type: "integer", minimum: 1, maximum: 600, default: 120 },
               aptRestoreTimeoutSec: { type: "integer", minimum: 1, maximum: 1800, default: 600 },
+              aptCacheMaxMiB: { type: "integer", minimum: 0, maximum: 99999, default: 128 },
               personalMiB: { type: "integer", minimum: 64, maximum: 99999, default: 2048 },
               companyMiB: { type: "integer", minimum: 64, maximum: 99999 },
               workspaceMiB: { type: "integer", minimum: 64, maximum: 99999 },

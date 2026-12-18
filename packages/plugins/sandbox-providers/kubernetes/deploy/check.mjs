@@ -20,8 +20,13 @@ for (const stage of stages) {
     adapterType: process.env.TEST_ADAPTER ?? "process", runId: randomUUID(),
   };
   const lease = await driver.onEnvironmentAcquireLease(params);
+  const peerParams = { ...params, runId: randomUUID() };
+  let sameAgentLease;
   console.log("Acquired", lease.providerLeaseId);
   try {
+    if (testApt && stage === "read") {
+      sameAgentLease = await driver.onEnvironmentAcquireLease(peerParams);
+    }
     const script = `
       set -eu
       id
@@ -57,15 +62,27 @@ for (const stage of stages) {
         sudo -n apt-get remove -y hello
       elif [ "${stage}" = removed ]; then
         ! command -v hello
+        tree --version
+        sudo -n apt-get remove -y tree
       fi
       echo verified
     `;
-    const result = await driver.onEnvironmentExecute({
+    const runs = [driver.onEnvironmentExecute({
       ...params, lease, command: "sh", args: ["-c", script], timeoutMs: 90000,
-    });
+    })];
+    if (sameAgentLease) runs.push(driver.onEnvironmentExecute({
+      ...peerParams, lease: sameAgentLease, command: "sh",
+      args: ["-ec", "hello; sudo -n apt-get install -y tree; tree --version"], timeoutMs: 90000,
+    }));
+    const [result, contender] = await Promise.all(runs);
+    if (contender && contender.exitCode !== 0) throw Error(`Concurrent APT install failed: ${contender.stderr}`);
     console.log(result.exitCode, result.stdout, result.stderr);
     if (result.exitCode !== 0 || !result.stdout.includes("verified")) throw Error("Sandbox check failed");
   } finally {
-    await driver.onEnvironmentReleaseLease({ ...params, ...lease, leaseMetadata: lease.metadata });
+    const releases = [driver.onEnvironmentReleaseLease({ ...params, ...lease, leaseMetadata: lease.metadata })];
+    if (sameAgentLease) releases.push(driver.onEnvironmentReleaseLease({
+      ...peerParams, ...sameAgentLease, leaseMetadata: sameAgentLease.metadata,
+    }));
+    await Promise.all(releases);
   }
 }

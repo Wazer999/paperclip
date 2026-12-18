@@ -32,9 +32,9 @@ helm upgrade --install cilium cilium --repo https://helm.cilium.io -n kube-syste
   --version 1.20.5 --set operator.replicas=1 --set ipam.mode=kubernetes --set kubeProxyReplacement=false --wait --timeout 10m
 kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.6/sandbox.yaml
 kubectl -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=300s
-docker build --build-arg EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" -t localhost/pc-agent:3 -f Dockerfile .
-docker save localhost/pc-agent:3 | k3s ctr images import -
-k3s ctr images label localhost/pc-agent:3 io.cri-containerd.pinned=pinned
+docker build --build-arg EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" -t localhost/pc-agent:4 -f Dockerfile .
+docker save localhost/pc-agent:4 | k3s ctr images import -
+k3s ctr images label localhost/pc-agent:4 io.cri-containerd.pinned=pinned
 umask 077
 if [[ ! -e .env ]]; then
   for key in DB_PASSWORD BETTER_AUTH_SECRET ACTION_SECRET; do
@@ -43,7 +43,7 @@ if [[ ! -e .env ]]; then
 fi
 install -d -m 750 -o root -g 1000 driver
 if [[ ! -e driver/profile.json ]]; then
-  echo '{"selfHosted":{"restorePackages":true,"personalMiB":2048},"adapters":[{"adapterType":"process","runtimeImage":"localhost/pc-agent:3"}]}' > driver/profile.json
+  echo '{"selfHosted":{"restorePackages":true,"personalMiB":2048,"maxPodAgeSec":3600,"aptCacheMaxMiB":128},"adapters":[{"adapterType":"process","runtimeImage":"localhost/pc-agent:4"}]}' > driver/profile.json
   chown root:1000 driver/profile.json
   chmod 640 driver/profile.json
 fi

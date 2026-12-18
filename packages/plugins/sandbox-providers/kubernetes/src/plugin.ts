@@ -1,11 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import { provisionSelfHostedStorage, resolveStorage, selfHostedEgressFqdns } from "./self-hosted.js";
-import { definePlugin } from "@paperclipai/plugin-sdk";
+import { definePlugin, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import type {
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
   PluginEnvironmentExecuteParams,
   PluginEnvironmentExecuteResult,
+  PluginEnvironmentInspectLeaseParams,
+  PluginEnvironmentLeaseObservation,
   PluginEnvironmentLease,
   PluginEnvironmentProbeParams,
   PluginEnvironmentProbeResult,
@@ -43,9 +45,10 @@ import {
 import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
 import { checkLeaseResumable, confirmSandboxDestroyed, destroyLeaseResources } from "./lease-lifecycle.js";
+import { creationLabels, creationName, inspectCreation, rollbackAcquisition } from "./acquisition-cleanup.js";
 import {
   appendNetworkEgressDenyHint,
-  createScopedNetworkEgressPolicyOrReleaseWorkload,
+  createScopedNetworkEgressPolicy,
   NETWORK_EGRESS_GRANT_PATH,
   parseScopedNetworkEgressGrant,
 } from "./scoped-network-egress.js";
@@ -417,7 +420,11 @@ const plugin = definePlugin({
     });
 
     const shutdownTime = storage ? new Date(deadline).toISOString() : undefined;
-    const jobName = `pc-${newRunUlidDns()}`;
+    const creation = params.creationOperationId ? {
+      attemptId: params.creationOperationId, companyId: params.companyId,
+      environmentId: params.environmentId, runId: params.runId,
+    } : undefined;
+    const jobName = creation ? creationName(creation.attemptId) : `pc-${newRunUlidDns()}`;
     const secretName = `${jobName}-env`;
 
     const labels = paperclipLabels({
@@ -428,6 +435,7 @@ const plugin = definePlugin({
     });
 
     if (storage) labels["paperclip.io/sandbox-name"] = jobName;
+    if (creation) Object.assign(labels, creationLabels(creation));
 
     // Pick the orchestrator and build the appropriate manifest based on backend.
     const isSandboxCrBackend = config.backend === "sandbox-cr";
@@ -467,8 +475,10 @@ const plugin = definePlugin({
     // The workload needs the per-run Secret to start. Publish the scoped
     // policy before that Secret so initial package restoration also uses it.
     const { uid: ownerUid } = await orchestrator.claim(clients, namespace, manifest);
-    const scopedNetworkPolicyName = await createScopedNetworkEgressPolicyOrReleaseWorkload(
-      {
+    let scopedNetworkPolicyName: string | null;
+    let podName: string | null;
+    try {
+      scopedNetworkPolicyName = await createScopedNetworkEgressPolicy({
         clients,
         namespace,
         mode: config.egressMode,
@@ -484,53 +494,50 @@ const plugin = definePlugin({
         },
         grant: scopedNetworkEgress,
         selfHosted: Boolean(storage),
-      },
-      () => orchestrator.release(clients, namespace, jobName),
-    );
+      });
 
-    // defaultEnv (non-secret base, e.g. the inference base URL) is layered first;
-    // the process-env secrets named by envKeys override it.
-    // Never inherit the control plane's provider credentials in personal pods.
-    const adapterEnv: Record<string, string> = storage ? {} : buildAdapterEnv(adapterDefaults);
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_POLICY = "kubernetes-default-deny";
-    if (!storage) adapterEnv.PAPERCLIP_NETWORK_EGRESS_GRANT_PATH = NETWORK_EGRESS_GRANT_PATH;
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_FQDNS = scopedNetworkEgress.allowFqdns.join(",");
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_CIDRS = scopedNetworkEgress.allowCidrs.join(",");
-    const bootstrapToken = generateBootstrapToken();
+      // defaultEnv (non-secret base, e.g. the inference base URL) is layered first;
+      // the process-env secrets named by envKeys override it.
+      // Never inherit the control plane's provider credentials in personal pods.
+      const adapterEnv: Record<string, string> = storage ? {} : buildAdapterEnv(adapterDefaults);
+      adapterEnv.PAPERCLIP_NETWORK_EGRESS_POLICY = "kubernetes-default-deny";
+      if (!storage) adapterEnv.PAPERCLIP_NETWORK_EGRESS_GRANT_PATH = NETWORK_EGRESS_GRANT_PATH;
+      adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_FQDNS = scopedNetworkEgress.allowFqdns.join(",");
+      adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_CIDRS = scopedNetworkEgress.allowCidrs.join(",");
+      const bootstrapToken = generateBootstrapToken();
 
-    // Secret ownerRef: for job backend, the Job owns the Secret (cascade delete).
-    // For sandbox-cr backend, the Sandbox CR owns the Secret.
-    // NOTE: For sandbox-cr, if the Secret outlives the Sandbox due to a cluster
-    // quirk, the release() call will still clean it up via namespace GC or
-    // explicit delete in a future iteration.
-    await createPerRunSecret(clients, {
-      namespace,
-      secretName,
-      runId: params.runId,
-      ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
-      ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
-      ownerName: jobName,
-      ownerUid,
-      bootstrapToken,
-      adapterEnv,
-    });
+      // Secret ownerRef: for job backend, the Job owns the Secret (cascade delete).
+      // For sandbox-cr backend, the Sandbox CR owns the Secret.
+      await createPerRunSecret(clients, {
+        namespace,
+        secretName,
+        runId: params.runId,
+        ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
+        ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
+        ownerName: jobName,
+        ownerUid,
+        bootstrapToken,
+        adapterEnv,
+      });
 
-    if (packageStartup) {
-      try {
+      if (packageStartup) {
         await sandboxCrOrchestrator.waitForCompletion(clients, namespace, jobName, {
           timeoutMs: Math.min(packageReadyMs, Math.max(0, deadline - Date.now())),
         });
-      } catch (error) {
-        try {
-          await orchestrator.release(clients, namespace, jobName);
-        } catch (cleanupError) {
-          throw new AggregateError([error, cleanupError], "Kubernetes package startup failed and sandbox cleanup could not be confirmed");
-        }
-        throw error;
       }
+      podName = await orchestrator.findPod(clients, namespace, jobName);
+      if (packageStartup && !podName) throw new Error("Ready Kubernetes sandbox has no backing Pod");
+    } catch (error) {
+      try {
+        await rollbackAcquisition(clients, { namespace, backend: config.backend, egressMode: config.egressMode },
+          jobName, scopedNetworkEgress.allowFqdns.length > 0 || scopedNetworkEgress.allowCidrs.length > 0, ownerUid);
+      } catch (cleanupError) {
+        const cause = error instanceof Error ? error.message : "unknown acquisition failure";
+        throw new AggregateError([error, cleanupError],
+          `${cause} (rollback failed for Kubernetes workload ${namespace}/${jobName})`, { cause: error });
+      }
+      throw error;
     }
-
-    const podName = await orchestrator.findPod(clients, namespace, jobName);
 
     const leaseMetadata: KubernetesLeaseMetadata = {
       // Projectless runs can transfer harness assets before realizing a workspace.
@@ -561,8 +568,20 @@ const plugin = definePlugin({
     };
   },
 
+  async onEnvironmentInspectLease(params: PluginEnvironmentInspectLeaseParams): Promise<PluginEnvironmentLeaseObservation> {
+    if (!params.creationOperation) return { providerLeaseId: params.providerLeaseId, state: "unknown" };
+    const config = kubernetesProviderConfigSchema.parse(params.config);
+    const namespace = deriveTenantNamespace(config, params.companyId);
+    const cleanup = await inspectCreation(makeKubeClients(createKubeConfig(config)),
+      { namespace, backend: config.backend, egressMode: config.egressMode }, {
+        attemptId: params.creationOperation.id, runId: params.creationOperation.runId,
+        companyId: params.companyId, environmentId: params.environmentId,
+      });
+    return { providerLeaseId: cleanup.providerLeaseId, state: "unknown", creationCleanup: cleanup };
+  },
+
   async onEnvironmentResumeLease(
-    params: PluginEnvironmentResumeLeaseParams & { leaseContextFingerprint?: string },
+    params: PluginEnvironmentResumeLeaseParams & { leaseContextFingerprint?: string; reattachActiveRun?: boolean },
   ): Promise<PluginEnvironmentLease> {
     const config = kubernetesProviderConfigSchema.parse(params.config);
     const previousCompatibility = params.leaseMetadata?.warmCompatibility;
@@ -612,10 +631,11 @@ const plugin = definePlugin({
     }
 
     const expiresAt = typeof previousCompatibility === "string"
-      ? await renewSandboxCrDeadline(clients, namespace, params.providerLeaseId, config.podActivityDeadlineSec * 1000)
+      ? await renewSandboxCrDeadline(clients, namespace, params.providerLeaseId,
+          config.podActivityDeadlineSec * 1000, config.selfHosted!.maxPodAgeSec * 1000, params.reattachActiveRun === true)
       : undefined;
     if (expiresAt === null) {
-      return { providerLeaseId: null, metadata: { expired: true, reason: "Kubernetes sandbox reached its hard lifetime" } };
+      return { providerLeaseId: null, metadata: { expired: true, reason: "Kubernetes sandbox reached its age or activity limit" } };
     }
 
     // A resumed lease starts with clean per-lease state: drop any stale upload
@@ -745,6 +765,21 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
+    if (params.leaseMetadata?.failedCreateCleanup !== undefined) {
+      const cleanup = readEnvironmentCreationCleanupError({
+        data: { schema: "paperclip/environment-creation-cleanup/v1", cleanup: params.leaseMetadata.failedCreateCleanup },
+      });
+      if (!cleanup?.runId || cleanup.companyId !== params.companyId || cleanup.environmentId !== params.environmentId ||
+          cleanup.providerLeaseId !== params.providerLeaseId) throw new Error("Kubernetes creation cleanup scope does not match");
+      const location = { namespace: deriveTenantNamespace(config, params.companyId), backend: config.backend, egressMode: config.egressMode };
+      const clients = makeKubeClients(createKubeConfig(config));
+      const verified = await inspectCreation(clients, location, { ...cleanup, runId: cleanup.runId }, cleanup);
+      await rollbackAcquisition(clients, location, verified.providerLeaseId, true, verified.observedProviderLeaseId);
+      if (location.backend === "sandbox-cr") {
+        await confirmSandboxDestroyed(clients, location.namespace, verified.providerLeaseId, verified.providerLeaseId);
+      }
+      return { providerLeaseId: verified.providerLeaseId, state: "destroyed" };
+    }
     const namespace =
       typeof params.leaseMetadata?.namespace === "string"
         ? params.leaseMetadata.namespace

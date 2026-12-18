@@ -1,12 +1,29 @@
 import type { KubeClients } from "./kube-client.js";
 import { buildNetworkPolicyManifests } from "./network-policy.js";
 import { buildCiliumNetworkPolicyManifest } from "./cilium-network-policy.js";
+import { isKubeNotFoundError } from "./lease-lifecycle.js";
 
 export const NETWORK_EGRESS_GRANT_PATH = "executionWorkspaceSettings.networkEgress";
 
 export interface ScopedNetworkEgressGrant {
   allowFqdns: string[];
   allowCidrs: string[];
+}
+
+export async function deleteScopedNetworkEgressPolicy(
+  clients: KubeClients, namespace: string, mode: "standard" | "cilium", name: string,
+): Promise<void> {
+  try {
+    if (mode === "cilium") {
+      await clients.custom.deleteNamespacedCustomObject({
+        group: "cilium.io", version: "v2", namespace, plural: "ciliumnetworkpolicies", name,
+      });
+    } else {
+      await clients.networking.deleteNamespacedNetworkPolicy({ namespace, name });
+    }
+  } catch (error) {
+    if (!isKubeNotFoundError(error)) throw error;
+  }
 }
 
 export function parseScopedNetworkEgressGrant(settings: unknown): ScopedNetworkEgressGrant {
@@ -79,25 +96,6 @@ export async function createScopedNetworkEgressPolicy(input: {
     await input.clients.networking.createNamespacedNetworkPolicy({ namespace: input.namespace, body: manifest as never });
   }
   return name;
-}
-
-export async function createScopedNetworkEgressPolicyOrReleaseWorkload(
-  input: Parameters<typeof createScopedNetworkEgressPolicy>[0],
-  releaseWorkload: () => Promise<void>,
-): Promise<string | null> {
-  try {
-    return await createScopedNetworkEgressPolicy(input);
-  } catch (policyError) {
-    try {
-      await releaseWorkload();
-    } catch (releaseError) {
-      throw new AggregateError(
-        [policyError, releaseError],
-        "Failed to create scoped network egress policy and release its workload",
-      );
-    }
-    throw policyError;
-  }
 }
 
 export function appendNetworkEgressDenyHint(stderr: string, grant: ScopedNetworkEgressGrant, selfHosted?: boolean): string {

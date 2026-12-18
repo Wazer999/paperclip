@@ -225,6 +225,7 @@ export async function deleteSandboxCr(
   clients: KubeClients,
   namespace: string,
   name: string,
+  uid?: string,
 ): Promise<void> {
   await clients.custom.deleteNamespacedCustomObject({
     group: SANDBOX_GROUP,
@@ -233,6 +234,7 @@ export async function deleteSandboxCr(
     plural: SANDBOX_PLURAL,
     name,
     propagationPolicy: "Foreground",
+    ...(uid ? { body: { preconditions: { uid }, propagationPolicy: "Foreground" } } : {}),
   });
 }
 
@@ -272,17 +274,27 @@ export async function renewSandboxCrDeadline(
   namespace: string,
   name: string,
   lifetimeMs: number,
+  maxAgeMs: number,
+  reattachActiveRun = false,
 ): Promise<string | null> {
   const locator = { group: SANDBOX_GROUP, version: SANDBOX_VERSION, namespace, plural: SANDBOX_PLURAL, name };
   const cr = await clients.custom.getNamespacedCustomObject(locator) as {
-    metadata?: { deletionTimestamp?: unknown };
+    metadata?: { deletionTimestamp?: unknown; creationTimestamp?: string };
     spec: Record<string, unknown>;
     status?: unknown;
   };
   const originalDeadline = typeof cr.spec.shutdownTime === "string" ? Date.parse(cr.spec.shutdownTime) : NaN;
   const now = Date.now();
+  const createdAt = Date.parse(cr.metadata?.creationTimestamp ?? "");
+  if (cr.metadata?.deletionTimestamp || cr.spec.replicas === 0 || !(originalDeadline > now)) return null;
+  // Recover the existing run without extending its deadline or admitting a
+  // new turn. Even an aged Pod may still be executing this run.
+  if (reattachActiveRun) return new Date(originalDeadline).toISOString();
   // Do not adopt a sandbox its controller may already be expiring.
-  if (cr.metadata?.deletionTimestamp || cr.spec.replicas === 0 || !(originalDeadline > now + 10_000)) return null;
+  if (originalDeadline <= now + 10_000) return null;
+  // The controller timestamp survives worker restarts. Age gates admission
+  // only, so a run already admitted has its full activity budget.
+  if (!Number.isFinite(createdAt) || createdAt + maxAgeMs <= now) return null;
   const expiresAt = new Date(now + lifetimeMs).toISOString();
   const { status: _status, ...resource } = cr;
   await clients.custom.replaceNamespacedCustomObject({

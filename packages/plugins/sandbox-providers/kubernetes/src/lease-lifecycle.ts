@@ -155,6 +155,7 @@ export interface DestroyLeaseInput {
   namespace: string;
   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
   name: string;
+  uid?: string;
   backend: "sandbox-cr" | "job";
   podName: string | null;
   secretName: string | null;
@@ -172,26 +173,29 @@ export async function destroyLeaseResources(
   input: DestroyLeaseInput,
 ): Promise<void> {
   if (input.backend === "sandbox-cr") {
-    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name));
+    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name, input.uid));
   } else {
-    await ignoreNotFound(deleteJob(clients, input.namespace, input.name));
+    await ignoreNotFound(deleteJob(clients, input.namespace, input.name, input.uid));
   }
+  const children: Promise<void>[] = [];
   if (input.podName) {
-    await ignoreNotFound(
+    children.push(ignoreNotFound(
       clients.core.deleteNamespacedPod({
         namespace: input.namespace,
         name: input.podName,
       }),
-    );
+    ));
   }
   if (input.secretName) {
-    await ignoreNotFound(
+    children.push(ignoreNotFound(
       clients.core.deleteNamespacedSecret({
         namespace: input.namespace,
         name: input.secretName,
       }),
-    );
+    ));
   }
+  const errors = (await Promise.allSettled(children)).filter((result) => result.status === "rejected");
+  if (errors.length) throw new AggregateError(errors.map(result => result.reason), "Kubernetes lease children could not be deleted");
 }
 
 export async function confirmSandboxDestroyed(

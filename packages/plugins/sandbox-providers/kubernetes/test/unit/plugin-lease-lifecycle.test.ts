@@ -10,6 +10,9 @@ vi.mock("../../src/kube-client.js", () => ({
 }));
 
 import plugin from "../../src/plugin.js";
+import { renewSandboxCrDeadline } from "../../src/sandbox-cr-orchestrator.js";
+import { rollbackAcquisition } from "../../src/acquisition-cleanup.js";
+import type { KubeClients } from "../../src/kube-client.js";
 
 const CONFIG = { inCluster: true, backend: "sandbox-cr" };
 
@@ -31,7 +34,7 @@ function notFound(): Error {
 
 function readySandboxCr(podName: string): Record<string, unknown> {
   return {
-    metadata: { uid: "uid-1" },
+    metadata: { uid: "uid-1", creationTimestamp: new Date().toISOString() },
     status: {
       conditions: [{ type: "Ready", status: "True" }],
       podName,
@@ -49,7 +52,7 @@ describe("self-hosted leases", () => {
   const runLeaseContext = { issueId: "issue-1", leaseContextFingerprint: "config-1" };
   const adapterConfig = {
     ...CONFIG, egressMode: "cilium",
-    selfHosted: { image: "localhost/old:1", restorePackages: true },
+    selfHosted: { image: "localhost/old:1", restorePackages: true, aptCacheMaxMiB: 16 },
     adapters: [
       { adapterType: "pi_local", runtimeImage: "localhost/pi:2", allowFqdns: ["deb.debian.org"] },
       { adapterType: "codex_local", runtimeImage: "localhost/codex:2", allowFqdns: ["api.openai.com"] },
@@ -58,10 +61,122 @@ describe("self-hosted leases", () => {
   };
   const acquire = plugin.definition.onEnvironmentAcquireLease!;
 
+  it("rolls back a Job and its scoped resources using the claimed identity", async () => {
+    const deleteJob = vi.fn().mockRejectedValue(notFound());
+    const deleteSecret = vi.fn().mockRejectedValue(notFound());
+    const deletePolicy = vi.fn().mockRejectedValue(notFound());
+    const clients = { batch: { deleteNamespacedJob: deleteJob }, core: { deleteNamespacedSecret: deleteSecret },
+      networking: { deleteNamespacedNetworkPolicy: deletePolicy } } as unknown as KubeClients;
+    await rollbackAcquisition(clients, { namespace: "tenant", backend: "job", egressMode: "standard" }, "pc-job", true, "uid-1");
+    expect(deleteJob).toHaveBeenCalledWith({ name: "pc-job", namespace: "tenant", propagationPolicy: "Foreground",
+      body: { preconditions: { uid: "uid-1" }, propagationPolicy: "Foreground" } });
+    expect(deleteSecret).toHaveBeenCalledWith({ name: "pc-job-env", namespace: "tenant" });
+    expect(deletePolicy).toHaveBeenCalledWith({ name: "pc-job-egress", namespace: "tenant" });
+  });
+
+  it("uses the immutable creation timestamp to stop admitting runs without shortening the active deadline", async () => {
+    const start = Date.parse("2026-12-18T12:00:00Z");
+    const cr = { metadata: { creationTimestamp: new Date(start).toISOString(), resourceVersion: "7" },
+      spec: { shutdownTime: new Date(start + 60_000).toISOString() } };
+    const replace = vi.fn(async ({ body }) => { cr.spec.shutdownTime = body.spec.shutdownTime; });
+    const clients = { custom: { getNamespacedCustomObject: vi.fn(async () => cr),
+      replaceNamespacedCustomObject: replace } } as unknown as KubeClients;
+    vi.useFakeTimers();
+    try {
+      for (const seconds of [30, 60, 90]) {
+        vi.setSystemTime(start + seconds * 1000);
+        const renewed = await renewSandboxCrDeadline(clients, "tenant", "pc-age", 60_000, 100_000);
+        expect(renewed).toBe(new Date(start + (seconds + 60) * 1000).toISOString());
+      }
+      vi.setSystemTime(start + 101_000);
+      expect(await renewSandboxCrDeadline(clients, "tenant", "pc-age", 60_000, 100_000)).toBeNull();
+      expect(await renewSandboxCrDeadline(clients, "tenant", "pc-age", 60_000, 100_000, true)).toBe(cr.spec.shutdownTime);
+      expect(cr.spec.shutdownTime).toBe(new Date(start + 150_000).toISOString());
+      expect(replace).toHaveBeenCalledTimes(3);
+      expect(replace.mock.calls[2]?.[0].body.metadata.resourceVersion).toBe("7");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["policy", "secret", "readiness", "APT", "Pod lookup", "rollback"])(
+    "rolls back the owned allocation after %s fails", async (stage) => {
+      const error = new Error(`${stage} failed`);
+      const create = vi.fn(async ({ plural }: { plural: string; body: { metadata: { name: string; labels: Record<string, string> } } }) => {
+        if (plural === "ciliumnetworkpolicies" && stage === "policy") throw error;
+        return { metadata: { uid: "created-uid" } };
+      });
+      const remove = vi.fn().mockRejectedValue(notFound());
+      const removeSecret = vi.fn().mockRejectedValue(notFound());
+      if (stage === "rollback") remove.mockRejectedValueOnce(new Error("Kubernetes API unavailable"));
+      const secret = vi.fn(async () => { if (stage === "secret" || stage === "rollback") throw error; });
+      const ready = readySandboxCr("agent-pod");
+      const readCr = vi.fn().mockResolvedValue(ready).mockResolvedValueOnce({});
+      if (stage === "readiness") readCr.mockRejectedValueOnce(error);
+      if (stage === "Pod lookup") readCr.mockResolvedValueOnce(ready).mockRejectedValueOnce(error);
+      if (stage === "APT") readCr.mockResolvedValueOnce({
+        ...ready, metadata: { labels: { "paperclip.io/restore-packages": "true" } },
+      });
+      h.clients = {
+        custom: { createNamespacedCustomObject: create, deleteNamespacedCustomObject: remove,
+          getNamespacedCustomObject: readCr },
+        core: { createNamespacedSecret: secret, deleteNamespacedSecret: removeSecret,
+          readNamespace: vi.fn().mockResolvedValue({
+            metadata: { labels: { "paperclip.io/company-id": companyId, "paperclip.io/runtime": "userns" } },
+          }),
+          readNamespacedPersistentVolumeClaim: vi.fn().mockResolvedValue({
+            spec: { storageClassName: "", resources: { requests: { storage: "2Gi" } } },
+            status: { phase: "Bound", capacity: { storage: "2Gi" } },
+          }),
+          readNamespacedPod: vi.fn().mockResolvedValue({ status: { containerStatuses: [
+            { name: "agent", ready: false, state: { terminated: { exitCode: 78 } } },
+          ] } }),
+        },
+        networking: { readNamespacedNetworkPolicy: vi.fn() },
+      };
+      const params = {
+        driverKey: "kubernetes", companyId, environmentId: "env-1", runId: "run-1", config: adapterConfig,
+        creationOperationId: "00000000-0000-4000-8000-000000000003",
+        agentId: "00000000-0000-4000-8000-000000000002", adapterType: "pi_local",
+      };
+      if (stage === "rollback") {
+        await expect(acquire(params)).rejects.toMatchObject({ cause: error });
+        const workload = create.mock.calls[0]![0].body;
+        const providerLeaseId = workload.metadata.name;
+        const inspect = plugin.definition.onEnvironmentInspectLease!;
+        readCr.mockResolvedValueOnce({ metadata: { uid: "created-uid", labels: { ...workload.metadata.labels, "paperclip-company-id": "foreign" } } });
+        const inspection = { ...params, providerLeaseId, creationOperation: { id: params.creationOperationId, runId: params.runId } };
+        await expect(inspect(inspection)).rejects.toThrow("ownership does not match");
+        readCr.mockResolvedValueOnce({ metadata: { uid: "created-uid", labels: workload.metadata.labels } });
+        const observation = await inspect(inspection);
+        const destroy = plugin.definition.onEnvironmentDestroyLease!;
+        readCr.mockRejectedValue(notFound());
+        vi.mocked(h.clients.core as { readNamespacedPod: ReturnType<typeof vi.fn> }).readNamespacedPod.mockRejectedValue(notFound());
+        const failed = { ...params, providerLeaseId, leaseMetadata: { failedCreateCleanup: observation.creationCleanup } };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await expect(destroy(failed)).resolves.toEqual({ providerLeaseId, state: "destroyed" });
+        }
+        readCr.mockResolvedValue(ready);
+      } else if (stage === "APT") await expect(acquire(params)).rejects.toThrow("APT package restoration failed");
+      else await expect(acquire(params)).rejects.toBe(error);
+      const name = create.mock.calls[0]?.[0].body.metadata.name;
+      expect(remove).toHaveBeenCalledWith(expect.objectContaining({
+        name, plural: "sandboxes", body: { preconditions: { uid: "created-uid" }, propagationPolicy: "Foreground" },
+      }));
+      expect(remove).toHaveBeenCalledWith(expect.objectContaining({ name: `${name}-egress`, plural: "ciliumnetworkpolicies" }));
+      expect(removeSecret).toHaveBeenCalledWith(expect.objectContaining({ name: `${name}-env` }));
+      create.mockResolvedValue({ metadata: { uid: "new-uid" } });
+      secret.mockResolvedValue(undefined);
+      await expect(acquire({ ...params, creationOperationId: "00000000-0000-4000-8000-000000000004" }))
+        .resolves.toMatchObject({ providerLeaseId: expect.any(String) });
+    },
+  );
+
   it("validates a curated registry without requiring the built-in default adapter", async () => {
     const validate = plugin.definition.onEnvironmentValidateConfig!;
     const params = { driverKey: "kubernetes", companyId, environmentId: "env-1" };
     await expect(validate({ ...params, config: adapterConfig })).resolves.toMatchObject({ ok: true });
+    await expect(validate({
+      ...params, config: { ...adapterConfig, selfHosted: { ...adapterConfig.selfHosted, aptCacheMaxMiB: -1 } },
+    })).resolves.toMatchObject({ ok: false });
     await expect(validate({
       ...params, config: { ...adapterConfig, egressAllowFqdns: ["*.example.org"] },
     })).resolves.toMatchObject({ ok: false, errors: ["Self-hosted egress requires exact DNS names"] });
@@ -110,6 +225,8 @@ describe("self-hosted leases", () => {
           volumeMounts: expect.arrayContaining([{ name: "personal", mountPath: "/var/lib/paperclip-packages", subPath: "packages" }]),
         }] } } },
       });
+      expect(createCustom.mock.calls[claimIndex]?.[0].body.spec.podTemplate.spec.containers[0].command.at(-1))
+        .toContain("restore 120 600 16");
       const dns = allowFqdns!.map((matchName) => ({ matchName }));
       expect(createCustom.mock.calls[policyIndex]?.[0].body).toMatchObject({
         spec: {

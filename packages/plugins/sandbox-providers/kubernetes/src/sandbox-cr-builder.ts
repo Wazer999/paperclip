@@ -20,7 +20,7 @@ import { PACKAGE_RESTORE_EXIT_CODE, PACKAGE_RESTORE_READY_FILE } from "./self-ho
 
 export interface BuildSandboxCrManifestInput {
   storage?: ReturnType<typeof import("./self-hosted.js").resolveStorage>;
-  packageStartup?: { aptUpdateTimeoutSec: number; aptRestoreTimeoutSec: number };
+  packageStartup?: { aptUpdateTimeoutSec: number; aptRestoreTimeoutSec: number; aptCacheMaxMiB: number };
   shutdownTime?: string;
   namespace: string;
   sandboxName: string;
@@ -105,7 +105,11 @@ export function buildSandboxCrManifest(
                 "/bin/sh",
                 "-c",
                 input.packageStartup
-                  ? `sudo -n /usr/local/bin/paperclip-apt-state restore ${input.packageStartup.aptUpdateTimeoutSec} ${input.packageStartup.aptRestoreTimeoutSec} || exit ${PACKAGE_RESTORE_EXIT_CODE}; exec sleep infinity`
+                  ? [
+                      `test "$(sudo -n /usr/local/bin/paperclip-apt-state version)" = 2 || { echo 'APT state requires an image derived from pc-agent:4' >&2; exit ${PACKAGE_RESTORE_EXIT_CODE}; }`,
+                      `sudo -n /usr/local/bin/paperclip-apt-state restore ${input.packageStartup.aptUpdateTimeoutSec} ${input.packageStartup.aptRestoreTimeoutSec} ${input.packageStartup.aptCacheMaxMiB} || exit ${PACKAGE_RESTORE_EXIT_CODE}`,
+                      "exec sleep infinity",
+                    ].join("; ")
                   : "sleep infinity",
               ],
               ...(input.packageStartup ? {
