@@ -2084,6 +2084,7 @@ function createSandboxEnvironmentDriver(
         const canReuseSandboxLease =
           supportsReusableLeases &&
           parsed.config.reuseLease &&
+          input.requestedExpiresAt == null &&
           input.heartbeatRunId !== null &&
           (input.executionWorkspaceId !== null || input.issueId !== null) &&
           input.agentId !== null;
@@ -2132,12 +2133,7 @@ function createSandboxEnvironmentDriver(
             reusableLeases: reusableExistingLeases,
           });
         }
-        const reusableProviderLeaseId =
-          supportsReusableLeases &&
-          parsed.config.reuseLease &&
-          input.heartbeatRunId !== null &&
-          (input.executionWorkspaceId !== null || input.issueId !== null) &&
-          input.agentId !== null
+        const reusableProviderLeaseId = canReuseSandboxLease
           ? findReusableSandboxLeaseId({ config: storedConfig, leases: reusableExistingLeases })
           : null;
         const reusableLease = reusableProviderLeaseId
@@ -2219,6 +2215,8 @@ function createSandboxEnvironmentDriver(
                       providerLeaseId: reusableLeaseProviderId,
                       leaseMetadata: reusableLease.metadata ?? undefined,
                       ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+                      ...(reusableLease.status === "active" && reusableLease.heartbeatRunId === input.heartbeatRunId
+                        ? { reattachActiveRun: true } : {}),
                     },
                     Math.min(
                       configuredResumeTimeoutMs,
@@ -3037,6 +3035,7 @@ function createSandboxEnvironmentDriver(
         issueId: input.lease.issueId, config, providerLeaseId: input.lease.providerLeaseId,
         leaseMetadata: input.lease.metadata ?? undefined,
         ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+        ...(input.lease.status === "active" ? { reattachActiveRun: true } : {}),
         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
       }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY));
       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
