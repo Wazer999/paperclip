@@ -16,6 +16,7 @@ import type {
   PluginEnvironmentSyncInParams,
   PluginEnvironmentSyncOutParams,
   PluginEnvironmentSyncResult,
+  PluginEnvironmentTerminationReceipt,
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
 } from "@paperclipai/plugin-sdk";
@@ -41,7 +42,7 @@ import {
 } from "./sandbox-cr-orchestrator.js";
 import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
-import { checkLeaseResumable, destroyLeaseResources } from "./lease-lifecycle.js";
+import { checkLeaseResumable, confirmSandboxDestroyed, destroyLeaseResources } from "./lease-lifecycle.js";
 import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
@@ -684,9 +685,12 @@ const plugin = definePlugin({
 
   async onEnvironmentReleaseLease(
     params: PluginEnvironmentReleaseLeaseParams,
-  ): Promise<void> {
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
+    if (config.selfHosted && params.cancelActiveWork) {
+      return plugin.definition.onEnvironmentDestroyLease!(params);
+    }
     const namespace =
       typeof params.leaseMetadata?.namespace === "string"
         ? params.leaseMetadata.namespace
@@ -738,7 +742,7 @@ const plugin = definePlugin({
 
   async onEnvironmentDestroyLease(
     params: PluginEnvironmentDestroyLeaseParams,
-  ): Promise<void> {
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
     const namespace =
@@ -757,7 +761,7 @@ const plugin = definePlugin({
       typeof params.leaseMetadata?.podName === "string" &&
       params.leaseMetadata.podName.length > 0
         ? params.leaseMetadata.podName
-        : null;
+        : config.selfHosted ? params.providerLeaseId : null;
 
     // Clear per-lease in-memory state up front, regardless of what the
     // cluster says — the lease is dead either way.
@@ -779,6 +783,10 @@ const plugin = definePlugin({
       podName,
       secretName,
     });
+    if (config.selfHosted && podName) {
+      await confirmSandboxDestroyed(clients, namespace, params.providerLeaseId, podName);
+      return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
+    }
   },
 
   async onEnvironmentExecute(

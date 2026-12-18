@@ -328,6 +328,23 @@ describe("onEnvironmentResumeLease", () => {
 });
 
 describe("onEnvironmentDestroyLease", () => {
+  it("confirms a cancelled self-hosted workload is gone before returning a receipt", async () => {
+    const readCr = vi.fn().mockRejectedValue(notFound());
+    const readPod = vi.fn().mockRejectedValue(notFound());
+    h.clients = {
+      custom: { deleteNamespacedCustomObject: vi.fn(), getNamespacedCustomObject: readCr },
+      core: { deleteNamespacedPod: vi.fn(), deleteNamespacedSecret: vi.fn(), readNamespacedPod: readPod },
+    };
+
+    await expect(plugin.definition.onEnvironmentReleaseLease!({
+      driverKey: "kubernetes", companyId: "acme", environmentId: "env-1",
+      config: { ...CONFIG, egressMode: "cilium", selfHosted: { image: "localhost/agent:3" } },
+      providerLeaseId: "pc-abc", leaseMetadata: leaseMetadata(), cancelActiveWork: true,
+    })).resolves.toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+    expect(readCr).toHaveBeenCalledWith(expect.objectContaining({ name: "pc-abc" }));
+    expect(readPod).toHaveBeenCalledWith({ namespace: "paperclip-acme", name: "pc-abc-pod" });
+  });
+
   it("deletes the Sandbox CR, pod, and per-run Secret", async () => {
     const deleteCr = vi.fn().mockResolvedValue({});
     const deletePod = vi.fn().mockResolvedValue({});

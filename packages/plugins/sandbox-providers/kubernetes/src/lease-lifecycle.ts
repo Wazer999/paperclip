@@ -16,11 +16,13 @@
  * half-deleted leases.
  */
 
+import { setTimeout as delay } from "node:timers/promises";
 import type { KubeClients } from "./kube-client.js";
 import { deleteJob, findPodForJob, getJobStatus } from "./job-orchestrator.js";
 import {
   deleteSandboxCr,
   findPodForSandbox,
+  getSandboxCrStatus,
   waitForSandboxReady,
 } from "./sandbox-cr-orchestrator.js";
 
@@ -190,4 +192,31 @@ export async function destroyLeaseResources(
       }),
     );
   }
+}
+
+export async function confirmSandboxDestroyed(
+  clients: KubeClients,
+  namespace: string,
+  name: string,
+  podName: string,
+): Promise<void> {
+  const absent = async (lookup: Promise<unknown>) => {
+    try {
+      await lookup;
+      return false;
+    } catch (error) {
+      if (isKubeNotFoundError(error)) return true;
+      throw error;
+    }
+  };
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    const [sandboxGone, podGone] = await Promise.all([
+      absent(getSandboxCrStatus(clients, namespace, name)),
+      absent(clients.core.readNamespacedPod({ namespace, name: podName })),
+    ]);
+    if (sandboxGone && podGone) return;
+    await delay(500);
+  }
+  throw new Error(`Sandbox ${namespace}/${name} destruction could not be confirmed within 45 seconds`);
 }
