@@ -9,6 +9,8 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
     echo 'node ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/node && chmod 0440 /etc/sudoers.d/node
 COPY --chmod=0755 apt-state.sh /usr/local/bin/paperclip-apt-state
 RUN rm -f /etc/apt/apt.conf.d/docker-clean && \
+    ln -s paperclip-apt-state /usr/local/bin/apt && \
+    ln -s paperclip-apt-state /usr/local/bin/apt-get && \
     echo 'DPkg::Post-Invoke { "/usr/local/bin/paperclip-apt-state record"; };' >/etc/apt/apt.conf.d/99paperclip-state
 ENV HOME=/home/paperclip PATH=/opt/agent-tools/bin:/home/paperclip/.local/bin:${PATH}
 WORKDIR /workspace
