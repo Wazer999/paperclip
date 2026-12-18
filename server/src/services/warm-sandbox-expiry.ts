@@ -54,7 +54,10 @@ export function warmWindowEndsAtSql() {
   const window = sql`least(coalesce(
     ${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`)},
     ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS}), ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
-  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
+  const providerWindow = positiveWindowSql(sql`${environmentLeases.metadata}->'providerWarmIdleTimeoutMs'`);
+  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 +
+    case when ${providerWindow} is not null then least(${providerWindow}, ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})
+      else (${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS}) end)`;
 }
 
 /**

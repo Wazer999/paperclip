@@ -15,7 +15,7 @@ metadata: {name: pc-driver}
 rules:
   - apiGroups: ["agents.x-k8s.io"]
     resources: ["sandboxes"]
-    verbs: ["create", "get", "delete", "list"]
+    verbs: ["create", "get", "delete", "list", "update"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]

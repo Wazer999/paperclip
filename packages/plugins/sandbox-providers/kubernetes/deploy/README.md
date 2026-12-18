@@ -43,14 +43,14 @@ The systemd service watches PVCs in the configured namespace and binds Retain lo
 The base image supplies Node, sudo, git and tini. Build each required harness as a small derived image on the shared base. Import the images into K3s and register each image under its Paperclip adapter type in driver/profile.json. Use the same architecture as the node. For example, for the release's Pi adapter:
 
 ```bash
-sudo docker build -t localhost/pc-pi:2 - <<'EOF'
-FROM localhost/pc-agent:2
+sudo docker build -t localhost/pc-pi:3 - <<'EOF'
+FROM localhost/pc-agent:3
 USER root
 RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@0.74.0
 USER 1000:1000
 EOF
-sudo docker save localhost/pc-pi:2 | sudo k3s ctr images import -
-sudo k3s ctr images label localhost/pc-pi:2 io.cri-containerd.pinned=pinned
+sudo docker save localhost/pc-pi:3 | sudo k3s ctr images import -
+sudo k3s ctr images label localhost/pc-pi:3 io.cri-containerd.pinned=pinned
 ```
 
 The installer registers the base image for Process. Add entries for each supported harness you install. The plugin selects the image from the saved agent's adapter type. An absent or disabled adapter fails allocation. Gateway and cloud adapters keep their service protocols. Configure the provider and use the board's lifecycle retry after provisioning.
@@ -59,8 +59,8 @@ The installer registers the base image for Process. Add entries for each support
 {
   "selfHosted": { "restorePackages": true, "personalMiB": 2048 },
   "adapters": [
-    { "adapterType": "process", "runtimeImage": "localhost/pc-agent:2" },
-    { "adapterType": "pi_local", "runtimeImage": "localhost/pc-pi:2", "allowFqdns": ["deb.debian.org"] }
+    { "adapterType": "process", "runtimeImage": "localhost/pc-agent:3" },
+    { "adapterType": "pi_local", "runtimeImage": "localhost/pc-pi:3", "allowFqdns": ["deb.debian.org"] }
   ]
 }
 ```
@@ -71,12 +71,16 @@ Pin the active locally imported image so kubelet can reclaim unused images witho
 
 ## Storage, security and verification
 
-Paperclip normally deletes the Sandbox after a release. The controller also expires each Sandbox at its requested deadline or at the configured lease limit, whichever comes first. Set podActivityDeadlineSec in driver/profile.json to change the default one-hour limit. For login support, the selected adapter and provider still need their normal authentication configuration.
+Paperclip keeps a successful agent task's compatible sandbox idle for 900 seconds. Set selfHosted.idleTimeoutSec in driver/profile.json to change the window or set it to 0 to disable reuse. The normal lease cleanup worker stops the Pod once the idle window ends and no active call holds the lease. It can resume cleanup after a server restart. The company, agent, task, workspace, adapter, configuration and credential versions must still match. Changes to the runtime profile invalidate the previous sandbox on the next acquire. Keep the root-owned access.sh current and refresh the driver role with systemctl start pc-driver-refresh.service on upgrades.
+
+The Sandbox controller also enforces the absolute lease limit, default one hour via podActivityDeadlineSec in driver/profile.json, and any shorter mandatory deadline for non-reusable allocations. Login and unsaved/ad-hoc probes use independent allocations.
+
+When selfHosted.restorePackages is enabled, selfHosted.aptUpdateTimeoutSec defaults to 120 and selfHosted.aptRestoreTimeoutSec defaults to 600. The plugin waits for startup as part of lease acquisition. Set PAPERCLIP_K8S_RPC_TIMEOUT_MS in .env to at least the sum of the two budgets plus 120 seconds for volume binding and Pod startup. The Compose default is 900000 milliseconds. Task command timeouts apply after startup. Paperclip reports a package startup failure and the agent container logs identify the failed APT stage.
 
 - The namespace uses baseline admission and restricted auditing. The Sandbox template uses hostUsers false, UID 1000, RuntimeDefault seccomp, no service account token, a writable container layer and scoped sudo. Check /proc/self/uid_map before enabling work. Stop if namespace root maps to host UID 0.
 - Personal ext4 filesystems back /home/paperclip, /workspace and /opt/agent-tools. Each shared filesystem has its own cap. The files are preallocated on disk. Set sizes before first use. Never delete or recreate a volume to resize it. Retain the fstab entries. Back up while quiescent.
-- Put user tools under /opt/agent-tools/bin or ~/.local/bin. With restorePackages enabled and images derived from pc-agent:2, successful APT install and removal transactions update the personal volume's package list. The next Pod installs the missing packages from its configured repositories before it becomes Ready. Allow the corresponding HTTPS mirror names in the profile. If restoration fails, Paperclip surfaces the failure and the Pod logs contain APT diagnostics. The list records package names. Image packages use the image defaults, and package versions, modified system files, local .deb files and changes made directly with dpkg are outside this mechanism.
+- Put user tools under /opt/agent-tools/bin or ~/.local/bin. With restorePackages enabled and images derived from pc-agent:3, successful APT install and removal transactions update the personal volume's package list. APT reuses matching downloads in the same agent's quota-backed archive and validates them against signed indexes. The transaction hook prunes archives older than 30 days and limits downloaded packages to 128 MiB or a quarter of the personal filesystem, whichever is smaller. APT may still refresh indexes and download current versions, dependencies or archives evicted by the cap. The list records package names. Image packages use the image defaults, and pinned package versions, modified system files, local .deb files and changes made directly with dpkg are outside this mechanism.
 - defaultResources.limits at the top level of driver/profile.json controls cpu, memory and ephemeral-storage. Defaults are 1, 1Gi and 1Gi. Kubelet enforces ephemeral storage through eviction. Only the ext4 volumes produce synchronous ENOSPC. The 15% node reserve is a provisioning and eviction threshold. Monitor df -h, kubectl describe node and docker system df. Docker logs rotate and kubelet collects unused images. Never prune volumes.
 - The baseline policy denies ingress and permits egress only to the node's TCP 3100 callback and the administrator-configured names. Cilium resolves those names to IPs. A shared CDN IP can serve multiple domains. For provider or MCP access use a dedicated restricted endpoint. Never grant a general-purpose proxy. Agents cannot add task-scoped egress grants to this profile.
 - check.mjs is a direct plugin smoke test for disposable identities. Run it beside plugin.js with a temporary kubeconfig from access.sh and the company profile as profile.json. Enable both shared volumes, then run node check.mjs COMPANY_UUID AGENT_UUID WORKSPACE_UUID SECOND_AGENT_UUID. TEST_EMPTY_VOLUME=1 exercises ENOSPC on a disposable personal quota of at most 256 MiB. TEST_APT=1 tests install, restoration, and removal across Pod replacements on a clean volume with restorePackages enabled and deb.debian.org allowed. TEST_ADAPTER selects an adapter from the profile and defaults to process. Use the same quota settings as the host provisioner.
-- To migrate an earlier draft deployment, keep the PVCs, quota sizes and fstab. Move the image to the adapter registry and rebuild derived images using pc-agent:2 before enabling restorePackages. Older profiles without a registry continue using selfHosted.image. Retire legacy apt-<agent UUID> Cilium policies once equivalent registry grants are in place, because those policies still grant access to existing agents. Remove any obsolete selfHosted.agents map. Existing personal and company claims keep their names. Old manually named team volumes are retained and can be copied into the relevant execution workspace by an administrator.
+- To migrate an earlier draft deployment, keep the PVCs, quota sizes and fstab. Move the image to the adapter registry and rebuild derived images using pc-agent:3 for persistent APT archives and configurable timeouts. Older profiles without a registry continue using selfHosted.image. Retire legacy apt-<agent UUID> Cilium policies once equivalent registry grants are in place, because those policies still grant access to existing agents. Remove any obsolete selfHosted.agents map. Existing personal and company claims keep their names. Old manually named team volumes are retained and can be copied into the relevant execution workspace by an administrator.

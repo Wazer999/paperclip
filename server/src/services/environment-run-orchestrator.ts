@@ -372,6 +372,7 @@ export function environmentRunOrchestrator(
     localEnvironmentId: string;
     adapterType: string;
     adapterConfig?: Record<string, unknown>;
+    leaseContextFingerprint?: string;
     admittedLifecycleMode?: "warm" | "per_turn";
     managedAiCredentialIdentity?: string;
     issueId: string | null;
@@ -459,6 +460,7 @@ export function environmentRunOrchestrator(
       adapterType: input.adapterType ?? null,
       newRunHarness: newTaskHostRunHarness(environment.driver, input),
       warmRunnerIdleTimeoutMs,
+      leaseContextFingerprint: input.leaseContextFingerprint,
       runnerReconnectGraceMs,
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
@@ -506,6 +508,7 @@ export function environmentRunOrchestrator(
         const resumed = await retryTransientResumeCall({ budgetMs: reattachResumeRetryBudgetMs, scope: "known_host",
           call: timeoutMs => environmentRuntime.resumeRunLease({
             environment, lease, requestedCwd: expected.remoteCwd, ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
             ...(warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs } : {}),
             ...(runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs } : {}),
           }) }).catch((error: unknown) => {

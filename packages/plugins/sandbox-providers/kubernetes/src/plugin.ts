@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { provisionSelfHostedStorage, resolveStorage, selfHostedEgressFqdns } from "./self-hosted.js";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
@@ -36,6 +36,8 @@ import { jobOrchestrator, JobTimeoutError } from "./job-orchestrator.js";
 import {
   sandboxCrOrchestrator,
   SandboxCrTimeoutError,
+  renewSandboxCrDeadline,
+  stopSandboxCr,
 } from "./sandbox-cr-orchestrator.js";
 import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
@@ -76,6 +78,19 @@ function deriveTenantNamespace(config: KubernetesProviderConfig, companyId: stri
   // to get a friendlier slug (e.g. "acme-corp") instead of the UUID-derived one.
   const slug = config.companySlug ?? deriveCompanySlug(companyId);
   return deriveNamespaceName(config.namespacePrefix, slug);
+}
+
+function warmCompatibility(
+  config: KubernetesProviderConfig,
+  params: { companyId: string; environmentId: string; issueId?: string | null; leaseContextFingerprint?: string },
+): string | undefined {
+  if (!config.selfHosted?.idleTimeoutSec || !params.issueId || !params.leaseContextFingerprint) return undefined;
+  // The driver credential rotates independently of sandbox compatibility and
+  // never enters the pod. All workload settings remain part of the scope.
+  const { kubeconfig: _credential, ...workloadConfig } = config;
+  return createHash("sha256").update(JSON.stringify([
+    params.companyId, params.environmentId, params.issueId ?? null, params.leaseContextFingerprint, workloadConfig,
+  ])).digest("hex");
 }
 
 function generateBootstrapToken(): string {
@@ -311,10 +326,14 @@ const plugin = definePlugin({
     params: PluginEnvironmentAcquireLeaseParams & {
       adapterType?: string;
       executionWorkspaceSettings?: Record<string, unknown> | null;
+      leaseContextFingerprint?: string;
     },
   ): Promise<PluginEnvironmentLease> {
     const config = kubernetesProviderConfigSchema.parse(params.config);
     const namespace = deriveTenantNamespace(config, params.companyId);
+    const warmIdentity = params.requestedExpiresAt == null && params.purpose !== "login"
+      ? warmCompatibility(config, params)
+      : undefined;
 
     // The adapter for THIS run is the agent's adapter (params.adapterType) when
     // supplied, so one environment can serve mixed harnesses; otherwise fall back
@@ -368,6 +387,13 @@ const plugin = definePlugin({
     const requestedDeadline = params.requestedExpiresAt == null
       ? Infinity : Date.parse(params.requestedExpiresAt);
     const deadline = Math.min(requestedDeadline, Date.now() + config.podActivityDeadlineSec * 1000);
+    const packageStartup = config.selfHosted?.restorePackages ? config.selfHosted : undefined;
+    const packageReadyMs = packageStartup
+      ? (packageStartup.aptUpdateTimeoutSec + packageStartup.aptRestoreTimeoutSec + 60) * 1000
+      : 0;
+    if (packageReadyMs && config.timeoutMs !== undefined && config.timeoutMs < 60_000 + packageReadyMs) {
+      throw new Error(`Kubernetes RPC timeout must be at least ${60_000 + packageReadyMs}ms for the configured APT startup budgets`);
+    }
     if (storage && (!Number.isFinite(deadline) || deadline <= Date.now())) {
       throw new Error("Self-hosted sandbox deadline must be valid and in the future");
     }
@@ -401,7 +427,6 @@ const plugin = definePlugin({
     });
 
     if (storage) labels["paperclip.io/sandbox-name"] = jobName;
-    const restorePackages = config.selfHosted?.restorePackages;
 
     // Pick the orchestrator and build the appropriate manifest based on backend.
     const isSandboxCrBackend = config.backend === "sandbox-cr";
@@ -412,7 +437,7 @@ const plugin = definePlugin({
           namespace,
           sandboxName: jobName,
           storage,
-          restorePackages,
+          packageStartup,
           shutdownTime,
           adapterType: effectiveAdapterType,
           image,
@@ -489,12 +514,31 @@ const plugin = definePlugin({
       adapterEnv,
     });
 
+    if (packageStartup) {
+      try {
+        await sandboxCrOrchestrator.waitForCompletion(clients, namespace, jobName, {
+          timeoutMs: Math.min(packageReadyMs, Math.max(0, deadline - Date.now())),
+        });
+      } catch (error) {
+        try {
+          await orchestrator.release(clients, namespace, jobName);
+        } catch (cleanupError) {
+          throw new AggregateError([error, cleanupError], "Kubernetes package startup failed and sandbox cleanup could not be confirmed");
+        }
+        throw error;
+      }
+    }
+
     const podName = await orchestrator.findPod(clients, namespace, jobName);
 
     const leaseMetadata: KubernetesLeaseMetadata = {
       // Projectless runs can transfer harness assets before realizing a workspace.
       ...(storage ? { remoteCwd: "/workspace" } : {}),
-      ...(restorePackages ? { restorePackages: true } : {}),
+      ...(packageStartup ? { restorePackages: true } : {}),
+      ...(warmIdentity ? {
+        warmCompatibility: warmIdentity,
+        providerWarmIdleTimeoutMs: config.selfHosted!.idleTimeoutSec * 1000,
+      } : {}),
       namespace,
       jobName,
       podName,
@@ -517,9 +561,14 @@ const plugin = definePlugin({
   },
 
   async onEnvironmentResumeLease(
-    params: PluginEnvironmentResumeLeaseParams,
+    params: PluginEnvironmentResumeLeaseParams & { leaseContextFingerprint?: string },
   ): Promise<PluginEnvironmentLease> {
     const config = kubernetesProviderConfigSchema.parse(params.config);
+    const previousCompatibility = params.leaseMetadata?.warmCompatibility;
+    if ((previousCompatibility || (config.selfHosted && params.leaseContextFingerprint)) &&
+        (!previousCompatibility || previousCompatibility !== warmCompatibility(config, params))) {
+      return { providerLeaseId: null, metadata: { expired: true, reason: "Kubernetes sandbox compatibility changed" } };
+    }
     const namespace =
       typeof params.leaseMetadata?.namespace === "string"
         ? params.leaseMetadata.namespace
@@ -561,6 +610,13 @@ const plugin = definePlugin({
       };
     }
 
+    const expiresAt = typeof previousCompatibility === "string"
+      ? await renewSandboxCrDeadline(clients, namespace, params.providerLeaseId, config.podActivityDeadlineSec * 1000)
+      : undefined;
+    if (expiresAt === null) {
+      return { providerLeaseId: null, metadata: { expired: true, reason: "Kubernetes sandbox reached its hard lifetime" } };
+    }
+
     // A resumed lease starts with clean per-lease state: drop any stale upload
     // interceptor buffers a previous run on this lease may have left behind.
     uploadInterceptorsByLease.delete(params.providerLeaseId);
@@ -581,6 +637,10 @@ const plugin = definePlugin({
       phase: check.phase,
       backend: leaseBackend,
       ...(params.leaseMetadata?.restorePackages === true ? { restorePackages: true } : {}),
+      ...(typeof previousCompatibility === "string" ? {
+        warmCompatibility: previousCompatibility,
+        providerWarmIdleTimeoutMs: config.selfHosted!.idleTimeoutSec * 1000,
+      } : {}),
       scopedNetworkPolicyName:
         typeof params.leaseMetadata?.scopedNetworkPolicyName === "string"
           ? params.leaseMetadata.scopedNetworkPolicyName
@@ -595,6 +655,7 @@ const plugin = definePlugin({
 
     return {
       providerLeaseId: params.providerLeaseId,
+      ...(expiresAt ? { expiresAt } : {}),
       metadata: {
         ...leaseMetadata,
         resumedLease: true,
@@ -658,6 +719,21 @@ const plugin = definePlugin({
         ?? (err as { code?: number; statusCode?: number }).statusCode;
       if (code !== 404) throw err;
     }
+  },
+
+  async onEnvironmentStopLease(params: PluginEnvironmentReleaseLeaseParams) {
+    if (!params.providerLeaseId) throw new Error("Cannot stop a Kubernetes sandbox without its provider lease ID");
+    const config = kubernetesProviderConfigSchema.parse(params.config);
+    const namespace = deriveTenantNamespace(config, params.companyId);
+    if (!config.selfHosted || params.leaseMetadata?.backend !== "sandbox-cr" || params.leaseMetadata.namespace !== namespace) {
+      throw new Error("Kubernetes stop-and-retain requires a self-hosted Sandbox lease");
+    }
+    const providerLeaseId = params.providerLeaseId;
+    const clients = makeKubeClients(createKubeConfig(config));
+    const state = await stopSandboxCr(clients, namespace, providerLeaseId);
+    uploadInterceptorsByLease.delete(providerLeaseId);
+    readySandboxesByLease.delete(providerLeaseId);
+    return { providerLeaseId, state };
   },
 
   async onEnvironmentDestroyLease(

@@ -71,9 +71,14 @@ describe("self-hosted leases", () => {
     h.clients = {
       custom: {
         createNamespacedCustomObject: createCustom,
-        getNamespacedCustomObject: vi.fn().mockResolvedValue(readySandboxCr("agent-pod")),
+        getNamespacedCustomObject: vi.fn().mockResolvedValue({
+          ...readySandboxCr("agent-pod"),
+          spec: { shutdownTime: new Date(Date.now() + 60_000).toISOString() },
+        }),
+        replaceNamespacedCustomObject: vi.fn(),
       },
       core: {
+        readNamespacedPod: vi.fn().mockResolvedValue({ status: { phase: "Running" } }),
         readNamespace: vi.fn().mockResolvedValue({
           metadata: { labels: { "paperclip.io/company-id": companyId, "paperclip.io/runtime": "userns" } },
         }),
@@ -88,6 +93,7 @@ describe("self-hosted leases", () => {
     const entries = adapterConfig.adapters.slice(0, 2);
     const leases = await Promise.all(entries.map(({ adapterType }, i) => acquire({
       driverKey: "kubernetes", companyId, environmentId: "env-1", runId: `run-${i}`,
+      issueId: "issue-1", leaseContextFingerprint: "config-1",
       agentId: `00000000-0000-4000-8000-00000000000${i + 2}`,
       adapterType, config: adapterConfig,
     })));
@@ -112,6 +118,24 @@ describe("self-hosted leases", () => {
       const secretIndex = createSecret.mock.calls.findIndex(([call]) => call.body.metadata.name === `${lease.providerLeaseId}-env`);
       expect(createCustom.mock.invocationCallOrder[policyIndex]).toBeLessThan(createSecret.mock.invocationCallOrder[secretIndex]!);
     }
+    const lease = leases[0]!;
+    const resume = plugin.definition.onEnvironmentResumeLease!;
+    const params = {
+      driverKey: "kubernetes", companyId, environmentId: "env-1", issueId: "issue-1",
+      leaseContextFingerprint: "config-1", config: adapterConfig,
+      providerLeaseId: lease.providerLeaseId!, leaseMetadata: lease.metadata,
+    };
+    expect(lease.metadata?.providerWarmIdleTimeoutMs).toBe(900_000);
+    await expect(resume(params)).resolves.toMatchObject({ providerLeaseId: lease.providerLeaseId });
+    for (const change of [
+      { leaseContextFingerprint: "rotated-secret" },
+      { issueId: "another-issue" },
+      { config: { ...adapterConfig, egressAllowFqdns: ["example.net"] } },
+      { config: { ...adapterConfig, adapters: adapterConfig.adapters.map(entry => ({ ...entry, runtimeImage: entry.runtimeImage + "-new" })) } },
+      { config: { ...adapterConfig, selfHosted: { ...adapterConfig.selfHosted, idleTimeoutSec: 0 } } },
+    ]) {
+      await expect(resume({ ...params, ...change })).resolves.toMatchObject({ providerLeaseId: null });
+    }
   });
 
   it("rejects unlisted or disabled adapters and task-supplied egress before provisioning", async () => {
@@ -126,6 +150,14 @@ describe("self-hosted leases", () => {
       ...base, adapterType: "pi_local",
       executionWorkspaceSettings: { networkEgress: { allowFqdns: ["example.org"] } },
     })).rejects.toThrow("cluster administrator only");
+  });
+
+  it("rejects an acquire RPC budget shorter than the package startup budget", async () => {
+    await expect(acquire({
+      driverKey: "kubernetes", companyId, environmentId: "env-1", runId: "run-1",
+      agentId: "00000000-0000-4000-8000-000000000002", adapterType: "pi_local",
+      config: { ...adapterConfig, timeoutMs: 120_000 },
+    })).rejects.toThrow("Kubernetes RPC timeout must be at least 840000ms");
   });
 
   it("exports the mounted workspace for native transfers before workspace realization", async () => {

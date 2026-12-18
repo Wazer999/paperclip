@@ -18,6 +18,7 @@ for (const [name, hook] of Object.entries(plugin.definition)) {
       adapters: profile.adapters,
       egressAllowFqdns: profile.egressAllowFqdns,
       imagePullSecrets: profile.imagePullSecrets,
+      timeoutMs: params.config?.timeoutMs,
       inCluster: name === "onEnvironmentValidateConfig",
     };
     if (!config.selfHosted) throw new Error("Missing self-hosted runtime profile");

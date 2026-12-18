@@ -279,6 +279,143 @@ index 50b835378..c8b3e5db4 100644
    ) {
      return null;
    }
+diff --git a/server/src/services/environment-run-orchestrator.ts b/server/src/services/environment-run-orchestrator.ts
+index 882da4b22..fb2c7d327 100644
+--- a/server/src/services/environment-run-orchestrator.ts
++++ b/server/src/services/environment-run-orchestrator.ts
+@@ -308,6 +308,7 @@ export function environmentRunOrchestrator(
+     localEnvironmentId: string;
+     adapterType: string;
+     adapterConfig?: Record<string, unknown>;
++    leaseContextFingerprint?: string;
+     admittedLifecycleMode?: "warm" | "per_turn";
+     managedAiCredentialIdentity?: string;
+     issueId: string | null;
+@@ -391,6 +392,7 @@ export function environmentRunOrchestrator(
+       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
+       adapterType: input.adapterType ?? null,
+       warmRunnerIdleTimeoutMs,
++      leaseContextFingerprint: input.leaseContextFingerprint,
+       runnerReconnectGraceMs,
+     };
+     let leaseRecord: EnvironmentRuntimeLeaseRecord;
+@@ -434,6 +436,7 @@ export function environmentRunOrchestrator(
+         const resumed = await retryTransientResumeCall({ budgetMs: reattachResumeRetryBudgetMs, scope: "known_host",
+           call: timeoutMs => environmentRuntime.resumeRunLease({
+             environment, lease, requestedCwd: expected.remoteCwd, ...(timeoutMs !== undefined ? { timeoutMs } : {}),
++            ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+             ...(warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs } : {}),
+             ...(runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs } : {}),
+           }) }).catch((error: unknown) => {
+diff --git a/server/src/services/environment-runtime.ts b/server/src/services/environment-runtime.ts
+index 0c54189b9..f2dcddc34 100644
+--- a/server/src/services/environment-runtime.ts
++++ b/server/src/services/environment-runtime.ts
+@@ -529,6 +529,7 @@ export interface EnvironmentDriverAcquireInput {
+    * its idle auto-stop strictly after the host's warm idle window.
+    */
+   warmRunnerIdleTimeoutMs?: number;
++  leaseContextFingerprint?: string;
+   /**
+    * The run's remote runner reconnect grace when the run places a remote runner
+    * on the sandbox. Forwarded to the provider worker only (never to lease
+@@ -591,6 +592,7 @@ export interface EnvironmentDriverLeaseInput {
+ 
+ export interface EnvironmentDriverResumeInput extends EnvironmentDriverLeaseInput {
+   requestedCwd?: string;
++  leaseContextFingerprint?: string;
+   /** The run's warm runner idle window, forwarded to the provider worker only. */
+   warmRunnerIdleTimeoutMs?: number;
+   /** The run's remote runner reconnect grace, forwarded to the provider worker only. */
+@@ -1132,10 +1134,13 @@ async function waitForSettlingReusableLease(db: Db, input: {
+ }
+ 
+ function reusableLeaseCanBeResumed(input: {
+-  lease: Pick<EnvironmentLease, "status" | "heartbeatRunId" | "metadata">;
++  lease: Pick<EnvironmentLease, "status" | "heartbeatRunId" | "metadata" | "lastUsedAt">;
+   heartbeatRunId: string | null;
+ }): boolean {
+   if (abandonedWorkspaceFilesParked(input.lease)) return false;
++  const idleWindow = input.lease.metadata?.providerWarmIdleTimeoutMs;
++  if (input.lease.status === "retained" && typeof idleWindow === "number" && Number.isSafeInteger(idleWindow) &&
++      input.lease.lastUsedAt.getTime() + idleWindow <= Date.now()) return false;
+   if (input.lease.status === "released" || input.lease.status === "retained") return true;
+   return input.lease.status === "active" && input.heartbeatRunId !== null && input.lease.heartbeatRunId === input.heartbeatRunId;
+ }
+@@ -1980,6 +1985,7 @@ function createSandboxEnvironmentDriver(
+                     config: workerConfig,
+                     providerLeaseId: reusableLease.providerLeaseId,
+                     leaseMetadata: reusableLease.metadata ?? undefined,
++                      ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+                   },
+                   Math.min(
+                     configuredResumeTimeoutMs,
+@@ -2094,6 +2100,7 @@ function createSandboxEnvironmentDriver(
+                 // environment's default adapter image (a pi agent then runs in the
+                 // opencode image and the harness binary is missing at exec time).
+                 adapterType: input.adapterType ?? undefined,
++                  ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+                 ...(input.resolveSnapshotIdentity ? { resolveSnapshotIdentity: true } : {}),
+                 // Forward a caller deadline so the provider configures a provider-side
+                 // expiry at or before it and returns the real provider expiry.
+@@ -2826,6 +2833,7 @@ function createSandboxEnvironmentDriver(
+         driverKey: providerKey, companyId: input.lease.companyId, environmentId: input.environment.id,
+         issueId: input.lease.issueId, config, providerLeaseId: input.lease.providerLeaseId,
+         leaseMetadata: input.lease.metadata ?? undefined,
++        ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
+       }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY));
+       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
+@@ -4171,6 +4179,7 @@ export function environmentRuntimeService(
+       requestedExpiresAt?: Date | null;
+       /** The run's warm runner idle window, forwarded to the provider worker only. */
+       warmRunnerIdleTimeoutMs?: number;
++      leaseContextFingerprint?: string;
+       /** The run's remote runner reconnect grace, forwarded to the provider worker only. */
+       runnerReconnectGraceMs?: number;
+       /**
+@@ -4209,6 +4218,7 @@ export function environmentRuntimeService(
+         requestedExpiresAt: input.requestedExpiresAt ?? null,
+         assertCompanyBinding: input.assertCompanyBinding,
+         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
++        ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
+       });
+ 
+@@ -4325,8 +4335,19 @@ export function environmentRuntimeService(
+             }
+             continue;
+           }
++          const idleTimeout = leaseSnapshot.metadata?.providerWarmIdleTimeoutMs;
++          const providerPluginId = leaseSnapshot.metadata?.pluginId;
++          const providerWarm = providerResourceDisposition === undefined && status === "released" &&
++            !cancelActiveWork && leaseSnapshot.status === "active" &&
++            leaseSnapshot.leasePolicy === "reuse_by_environment" &&
++            typeof idleTimeout === "number" && Number.isSafeInteger(idleTimeout) && idleTimeout > 0 &&
++            typeof providerPluginId === "string" &&
++            options.pluginWorkerManager?.getWorker(providerPluginId)?.supportedMethods?.includes("environmentStopLease") &&
++            (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
++              eq(heartbeatRuns.id, heartbeatRunId), eq(heartbeatRuns.companyId, leaseSnapshot.companyId),
++            )))[0]?.status === "succeeded";
+           if (
+-            providerResourceDisposition === "keep_running" &&
++            (providerResourceDisposition === "keep_running" || providerWarm) &&
+             leaseSnapshot.leasePolicy === "reuse_by_environment"
+           ) {
+             const lease = await environmentsSvc.releaseLease(
+diff --git a/server/src/services/execution-policy-bootstrap.ts b/server/src/services/execution-policy-bootstrap.ts
+index a84288436..ed333631f 100644
+--- a/server/src/services/execution-policy-bootstrap.ts
++++ b/server/src/services/execution-policy-bootstrap.ts
+@@ -115,6 +115,8 @@ export function parseExecutionPolicyBootstrapEnv(
+ 
+   const rpcTimeoutMs = parsePositiveIntMs(env.PAPERCLIP_K8S_RPC_TIMEOUT_MS);
+   if (rpcTimeoutMs !== undefined) kubernetesConfig.timeoutMs = rpcTimeoutMs;
++  const reuseLease = parseBool(env.PAPERCLIP_K8S_REUSE_LEASE);
++  if (reuseLease !== undefined) kubernetesConfig.reuseLease = reuseLease;
+ 
+   const adapterType = env.PAPERCLIP_K8S_ADAPTER_TYPE?.trim();
+   if (adapterType) kubernetesConfig.adapterType = adapterType;
 diff --git a/server/src/services/heartbeat/environment-selection.ts b/server/src/services/heartbeat/environment-selection.ts
 index a93ed80d0..3c60fba5b 100644
 --- a/server/src/services/heartbeat/environment-selection.ts
@@ -312,15 +449,16 @@ index a93ed80d0..3c60fba5b 100644
        await environmentsSvc.findKubernetesEnvironment(agent.companyId);
      if (!kubernetesEnvironment) {
 diff --git a/server/src/services/heartbeat/workspace-preparation.ts b/server/src/services/heartbeat/workspace-preparation.ts
-index 6ce11d44c..c952f6fc0 100644
+index 6ce11d44c..8852f7430 100644
 --- a/server/src/services/heartbeat/workspace-preparation.ts
 +++ b/server/src/services/heartbeat/workspace-preparation.ts
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
++import { createEffectiveRunConfigFingerprints } from "../effective-run-config-fingerprints.js";
 +import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
  import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } from "../native-runtime/remote-recovery-lease-mismatch.js";
  import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
  import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
-@@ -683,6 +684,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
+@@ -683,6 +685,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
      }
    }
    const assertAllowedEnvironment = (environment: Environment) => {
@@ -328,6 +466,33 @@ index 6ce11d44c..c952f6fc0 100644
      const allowlistDecision = evaluateExecutionAllowlist(executionPolicy, {
        driver: environment.driver,
        provider:
+@@ -728,6 +731,18 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
+   if (priorVerificationLease && (!priorVerificationLease.releasedAt || priorVerificationLease.cleanupStatus !== "success"))
+     await releaseVerificationLease(priorVerificationLease.id);
+   const retryCandidate = input.task.retryWorkspaceCandidate;
++  const leaseContextFingerprint = selectedEnvironmentForConfig?.config.reuseLease === true
++    ? createEffectiveRunConfigFingerprints({
++        lease: {
++          adapterConfig: agent.adapterConfig,
++          runtimeConfig: agent.runtimeConfig,
++          credentialIdentity: input.config.managedAiCredentialIdentity,
++          workspaceConfig: configSnapshot,
++          trustMode: trustPreset.kind,
++        },
++        secretManifest,
++      }).leaseFingerprint.fingerprint
++    : undefined;
+   const environmentAcquisitionInput = (
+     persistedExecutionWorkspace: Parameters<typeof envOrchestrator.acquireForRun>[0]["persistedExecutionWorkspace"],
+     projectId: string | null,
+@@ -738,6 +753,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
+     localEnvironmentId: localEnvironment.id,
+     adapterType: agent.adapterType,
+     adapterConfig: parseObject(agent.adapterConfig),
++    leaseContextFingerprint,
+     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
+     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
+     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,
 diff --git a/server/src/services/remote-workspaces.ts b/server/src/services/remote-workspaces.ts
 index d1dbb261e..8c7c2ec10 100644
 --- a/server/src/services/remote-workspaces.ts
@@ -350,3 +515,19 @@ index d1dbb261e..8c7c2ec10 100644
  }
  
  export function supportsRemoteWorkspaceExecution(adapterType: string, environmentDriver: string | null | undefined) {
+diff --git a/server/src/services/warm-sandbox-expiry.ts b/server/src/services/warm-sandbox-expiry.ts
+index 4261d5350..72b749e37 100644
+--- a/server/src/services/warm-sandbox-expiry.ts
++++ b/server/src/services/warm-sandbox-expiry.ts
+@@ -54,7 +54,10 @@ export function warmWindowEndsAtSql() {
+   const window = sql`least(coalesce(
+     ${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`)},
+     ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS}), ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
+-  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
++  const providerWindow = positiveWindowSql(sql`${environmentLeases.metadata}->'providerWarmIdleTimeoutMs'`);
++  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 +
++    case when ${providerWindow} is not null then least(${providerWindow}, ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})
++      else (${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS}) end)`;
+ }
+ 
+ /**

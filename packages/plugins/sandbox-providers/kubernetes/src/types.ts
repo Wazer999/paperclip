@@ -10,6 +10,7 @@ export const kubernetesProviderConfigSchema = z
     selfHosted: selfHostedSchema.optional(),
     inCluster: z.boolean().default(false),
     kubeconfig: z.string().optional(),
+    timeoutMs: z.number().int().positive().optional(),
 
     namespacePrefix: z.string().regex(/^[a-z0-9-]{1,32}$/).default("paperclip-"),
     companySlug: z.string().regex(/^[a-z0-9-]{1,32}$/).optional(),
@@ -95,6 +96,8 @@ export function parseKubernetesProviderConfig(input: unknown): KubernetesProvide
 export interface KubernetesLeaseMetadata {
   remoteCwd?: string;
   restorePackages?: true;
+  providerWarmIdleTimeoutMs?: number;
+  warmCompatibility?: string;
   namespace: string;
   /** Name of the workload resource (Job name for job backend, Sandbox CR name for sandbox-cr backend). */
   jobName: string;

@@ -236,6 +236,61 @@ export async function deleteSandboxCr(
   });
 }
 
+export async function stopSandboxCr(
+  clients: KubeClients,
+  namespace: string,
+  name: string,
+): Promise<"stopped" | "destroyed"> {
+  const locator = { group: SANDBOX_GROUP, version: SANDBOX_VERSION, namespace, plural: SANDBOX_PLURAL, name };
+  const notFound = (error: { code?: number; statusCode?: number }) => (error.code ?? error.statusCode) === 404;
+  const cr = await clients.custom.getNamespacedCustomObject(locator).catch((error) => {
+    if (!notFound(error)) throw error;
+    return null;
+  }) as { spec: Record<string, unknown>; status?: { podName?: string } } | null;
+  if (!cr) return "destroyed";
+  if (cr.spec.replicas !== 0) {
+    const { status: _status, ...resource } = cr;
+    await clients.custom.replaceNamespacedCustomObject({
+      ...locator, body: { ...resource, spec: { ...cr.spec, replicas: 0 } },
+    });
+  }
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    try {
+      await clients.core.readNamespacedPod({ namespace, name: cr.status?.podName || name });
+    } catch (error) {
+      if (!notFound(error as { code?: number; statusCode?: number })) throw error;
+      return "stopped";
+    }
+    await sleep(500);
+  }
+  throw new Error(`Sandbox ${namespace}/${name} did not stop within 45 seconds`);
+}
+
+export async function renewSandboxCrDeadline(
+  clients: KubeClients,
+  namespace: string,
+  name: string,
+  lifetimeMs: number,
+): Promise<string | null> {
+  const locator = { group: SANDBOX_GROUP, version: SANDBOX_VERSION, namespace, plural: SANDBOX_PLURAL, name };
+  const cr = await clients.custom.getNamespacedCustomObject(locator) as {
+    metadata?: { deletionTimestamp?: unknown };
+    spec: Record<string, unknown>;
+    status?: unknown;
+  };
+  const originalDeadline = typeof cr.spec.shutdownTime === "string" ? Date.parse(cr.spec.shutdownTime) : NaN;
+  const now = Date.now();
+  // Do not adopt a sandbox its controller may already be expiring.
+  if (cr.metadata?.deletionTimestamp || cr.spec.replicas === 0 || !(originalDeadline > now + 10_000)) return null;
+  const expiresAt = new Date(now + lifetimeMs).toISOString();
+  const { status: _status, ...resource } = cr;
+  await clients.custom.replaceNamespacedCustomObject({
+    ...locator, body: { ...resource, spec: { ...cr.spec, shutdownTime: expiresAt } },
+  });
+  return expiresAt;
+}
+
 /**
  * Wait until the Sandbox CR's pod reaches Ready phase (i.e., the pod is up and
  * exec-able). This is NOT waiting for a workload to finish — the Sandbox pod
@@ -267,6 +322,9 @@ export async function waitForSandboxReady(
     }) as Record<string, unknown>;
 
     const status = (cr.status as Record<string, unknown>) ?? {};
+    if ((cr.spec as { replicas?: number } | undefined)?.replicas === 0) {
+      throw new Error(`Sandbox ${namespace}/${name} is stopped`);
+    }
     // agent-sandbox v1alpha1 uses status.conditions[type=Ready,status=True],
     // not status.phase. Fall back to phase for forward-compat.
     const conditions = Array.isArray(status.conditions) ? status.conditions as Array<Record<string, unknown>> : [];

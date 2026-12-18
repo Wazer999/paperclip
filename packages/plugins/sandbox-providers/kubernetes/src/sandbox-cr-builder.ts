@@ -20,7 +20,7 @@ import { PACKAGE_RESTORE_EXIT_CODE, PACKAGE_RESTORE_READY_FILE } from "./self-ho
 
 export interface BuildSandboxCrManifestInput {
   storage?: ReturnType<typeof import("./self-hosted.js").resolveStorage>;
-  restorePackages?: boolean;
+  packageStartup?: { aptUpdateTimeoutSec: number; aptRestoreTimeoutSec: number };
   shutdownTime?: string;
   namespace: string;
   sandboxName: string;
@@ -52,7 +52,7 @@ export function buildSandboxCrManifest(
       namespace: input.namespace,
       labels: {
         ...input.labels,
-        ...(input.restorePackages ? { "paperclip.io/restore-packages": "true" } : {}),
+        ...(input.packageStartup ? { "paperclip.io/restore-packages": "true" } : {}),
       },
       // No ownerReferences: paperclip-server is out-of-cluster. Release is
       // explicit delete.
@@ -104,11 +104,11 @@ export function buildSandboxCrManifest(
                 "--",
                 "/bin/sh",
                 "-c",
-                input.restorePackages
-                  ? `sudo -n /usr/local/bin/paperclip-apt-state restore || exit ${PACKAGE_RESTORE_EXIT_CODE}; exec sleep infinity`
+                input.packageStartup
+                  ? `sudo -n /usr/local/bin/paperclip-apt-state restore ${input.packageStartup.aptUpdateTimeoutSec} ${input.packageStartup.aptRestoreTimeoutSec} || exit ${PACKAGE_RESTORE_EXIT_CODE}; exec sleep infinity`
                   : "sleep infinity",
               ],
-              ...(input.restorePackages ? {
+              ...(input.packageStartup ? {
                 readinessProbe: {
                   exec: { command: ["/usr/bin/test", "-f", PACKAGE_RESTORE_READY_FILE] },
                   periodSeconds: 2,

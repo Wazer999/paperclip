@@ -5,6 +5,9 @@ import type { KubeClients } from "./kube-client.js";
 export const selfHostedSchema = z.strictObject({
   image: z.string().min(1).optional(),
   restorePackages: z.boolean().default(false),
+  idleTimeoutSec: z.number().int().min(0).max(3600).default(900),
+  aptUpdateTimeoutSec: z.number().int().min(1).max(600).default(120),
+  aptRestoreTimeoutSec: z.number().int().min(1).max(1800).default(600),
   personalMiB: z.number().int().min(64).max(99999).default(2048),
   companyMiB: z.number().int().min(64).max(99999).optional(),
   workspaceMiB: z.number().int().min(64).max(99999).optional(),
