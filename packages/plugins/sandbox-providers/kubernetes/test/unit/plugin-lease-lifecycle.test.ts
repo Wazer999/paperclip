@@ -45,6 +45,8 @@ beforeEach(() => {
 
 describe("self-hosted leases", () => {
   const companyId = "00000000-0000-4000-8000-000000000001";
+  // The trusted server adds this context to the SDK lease RPC payload.
+  const runLeaseContext = { issueId: "issue-1", leaseContextFingerprint: "config-1" };
   const adapterConfig = {
     ...CONFIG, egressMode: "cilium",
     selfHosted: { image: "localhost/old:1", restorePackages: true },
@@ -93,7 +95,7 @@ describe("self-hosted leases", () => {
     const entries = adapterConfig.adapters.slice(0, 2);
     const leases = await Promise.all(entries.map(({ adapterType }, i) => acquire({
       driverKey: "kubernetes", companyId, environmentId: "env-1", runId: `run-${i}`,
-      issueId: "issue-1", leaseContextFingerprint: "config-1",
+      ...runLeaseContext,
       agentId: `00000000-0000-4000-8000-00000000000${i + 2}`,
       adapterType, config: adapterConfig,
     })));
@@ -121,20 +123,26 @@ describe("self-hosted leases", () => {
     const lease = leases[0]!;
     const resume = plugin.definition.onEnvironmentResumeLease!;
     const params = {
-      driverKey: "kubernetes", companyId, environmentId: "env-1", issueId: "issue-1",
-      leaseContextFingerprint: "config-1", config: adapterConfig,
+      driverKey: "kubernetes", companyId, environmentId: "env-1",
+      ...runLeaseContext, config: adapterConfig,
       providerLeaseId: lease.providerLeaseId!, leaseMetadata: lease.metadata,
     };
     expect(lease.metadata?.providerWarmIdleTimeoutMs).toBe(900_000);
     await expect(resume(params)).resolves.toMatchObject({ providerLeaseId: lease.providerLeaseId });
     for (const change of [
       { leaseContextFingerprint: "rotated-secret" },
+      { leaseContextFingerprint: undefined },
+      { companyId: "00000000-0000-4000-8000-000000000004" },
       { issueId: "another-issue" },
       { config: { ...adapterConfig, egressAllowFqdns: ["example.net"] } },
       { config: { ...adapterConfig, adapters: adapterConfig.adapters.map(entry => ({ ...entry, runtimeImage: entry.runtimeImage + "-new" })) } },
+      { config: { ...adapterConfig, selfHosted: { ...adapterConfig.selfHosted, companyMiB: 512 } } },
       { config: { ...adapterConfig, selfHosted: { ...adapterConfig.selfHosted, idleTimeoutSec: 0 } } },
     ]) {
-      await expect(resume({ ...params, ...change })).resolves.toMatchObject({ providerLeaseId: null });
+      await expect(resume({ ...params, ...change })).resolves.toMatchObject({
+        providerLeaseId: null,
+        metadata: { expired: true, reason: "Kubernetes sandbox compatibility changed" },
+      });
     }
   });
 
