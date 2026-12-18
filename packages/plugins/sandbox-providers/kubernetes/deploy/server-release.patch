@@ -177,16 +177,54 @@ index df0521c8d..f3a7fed30 100644
        checks.push({
          code: "process_command_resolvable",
          level: "info",
+diff --git a/server/src/adapters/registry.ts b/server/src/adapters/registry.ts
+index eb047a7a0..32f530bfe 100644
+--- a/server/src/adapters/registry.ts
++++ b/server/src/adapters/registry.ts
+@@ -1072,6 +1072,13 @@ function registerBuiltInAdapters() {
+ 
+ registerBuiltInAdapters();
+ 
++const outboundServiceAdapters = new Set([httpAdapter, openclawGatewayAdapter, hermesGatewayAdapter, cursorCloudAdapter, headlessAdapter]);
++
++export function adapterStartsNoHostProcess(type: string): boolean {
++  const adapter = findActiveServerAdapter(type);
++  return adapter !== null && outboundServiceAdapters.has(adapter);
++}
++
+ // ---------------------------------------------------------------------------
+ // Load external adapter plugins (e.g. droid_local)
+ //
+diff --git a/server/src/routes/agents.ts b/server/src/routes/agents.ts
+index 0248424f2..d4105bbdd 100644
+--- a/server/src/routes/agents.ts
++++ b/server/src/routes/agents.ts
+@@ -3463,6 +3463,7 @@ export function agentRoutes(
+           ? savedAgent?.defaultEnvironmentId
+           : asNonEmptyString(req.body.environmentId),
+         aiBinding?.provider === "github",
++        type,
+       );
+       // Fail closed on a foreign environment before any secret resolution, env
+       // merge, target resolution, sandbox lease, or adapter test runs. The
 diff --git a/server/src/services/agent-environment-test.ts b/server/src/services/agent-environment-test.ts
-index 9a1f8859a..ef667639e 100644
+index 9a1f8859a..346c4ec52 100644
 --- a/server/src/services/agent-environment-test.ts
 +++ b/server/src/services/agent-environment-test.ts
-@@ -47,9 +47,11 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
+@@ -1,3 +1,4 @@
++import { adapterStartsNoHostProcess } from "../adapters/registry.js";
+ import { join } from "node:path";
+ import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
+ import { pluginRunnerAiConnectionRequiredTestResult } from "./plugin-runner-ai-connection.js";
+@@ -46,10 +47,13 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
+   // A null agent override inherits the instance default, just like dispatch.
    // Resolve this before secrets or probes so a default remote environment can
    // never accidentally validate the account on the control-plane host.
-   async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, copilot = false) {
+-  async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, copilot = false) {
 -    if (copilot && (await instanceSettings.getGeneral()).executionMode === "kubernetes") {
++  async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, copilot = false, adapterType?: string) {
 +    if ((await instanceSettings.getGeneral()).executionMode === "kubernetes") {
++      if (adapterType && adapterStartsNoHostProcess(adapterType)) return null;
        const kubernetes = await environmentsSvc.findKubernetesEnvironment(companyId);
 -      if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
 +      if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", {
@@ -195,6 +233,19 @@ index 9a1f8859a..ef667639e 100644
        return kubernetes.id;
      }
      if (environmentId) return environmentId;
+diff --git a/server/src/services/agent-harness-verification.ts b/server/src/services/agent-harness-verification.ts
+index 58883d98f..dc7fe74c9 100644
+--- a/server/src/services/agent-harness-verification.ts
++++ b/server/src/services/agent-harness-verification.ts
+@@ -119,7 +119,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
+     if (binding || usesCloudTrial) config = { ...config, env: stripAiAuthBindings(config.env) };
+     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
+     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
+-    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
++    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot", agent.adapterType);
+     if (environmentId) {
+       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
+       const environment = await environments.getById(environmentId);
 diff --git a/server/src/services/environment-execution-target.ts b/server/src/services/environment-execution-target.ts
 index 50b835378..c8b3e5db4 100644
 --- a/server/src/services/environment-execution-target.ts
@@ -228,6 +279,55 @@ index 50b835378..c8b3e5db4 100644
    ) {
      return null;
    }
+diff --git a/server/src/services/heartbeat/environment-selection.ts b/server/src/services/heartbeat/environment-selection.ts
+index a93ed80d0..3c60fba5b 100644
+--- a/server/src/services/heartbeat/environment-selection.ts
++++ b/server/src/services/heartbeat/environment-selection.ts
+@@ -1,3 +1,4 @@
++import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
+ import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
+ import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
+ import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
+@@ -249,7 +250,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
+     instanceDefaultEnvironmentId:
+       resolvedInstanceSettings.defaultEnvironmentId ?? null,
+     localDefaultEnvironmentId: localEnvironment.id,
+-    managedSandboxOnly,
++    managedSandboxOnly: managedSandboxOnly && !adapterStartsNoHostProcess(agent.adapterType),
+     managedSandboxEnvironmentId: managedSandboxEnvironment?.id ?? null,
+   });
+   const effectiveExecutionWorkspaceMode: ReturnType<
+@@ -267,8 +268,11 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
+   const executionForcedToKubernetes =
+     isExecutionForcedToKubernetes(executionPolicy);
+   if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
+-  let selectedEnvironmentId = environmentResolution.environmentId;
+-  if (executionForcedToKubernetes && !providerApiPlacement) {
++  const startsNoHostProcess = adapterStartsNoHostProcess(agent.adapterType);
++  let selectedEnvironmentId = executionForcedToKubernetes && startsNoHostProcess && !admittedLease
++    ? localEnvironment.id
++    : environmentResolution.environmentId;
++  if (executionForcedToKubernetes && !providerApiPlacement && !startsNoHostProcess) {
+     let kubernetesEnvironment =
+       await environmentsSvc.findKubernetesEnvironment(agent.companyId);
+     if (!kubernetesEnvironment) {
+diff --git a/server/src/services/heartbeat/workspace-preparation.ts b/server/src/services/heartbeat/workspace-preparation.ts
+index 6ce11d44c..c952f6fc0 100644
+--- a/server/src/services/heartbeat/workspace-preparation.ts
++++ b/server/src/services/heartbeat/workspace-preparation.ts
+@@ -1,3 +1,4 @@
++import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
+ import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } from "../native-runtime/remote-recovery-lease-mismatch.js";
+ import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
+ import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
+@@ -683,6 +684,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
+     }
+   }
+   const assertAllowedEnvironment = (environment: Environment) => {
++    if (adapterStartsNoHostProcess(agent.adapterType)) return;
+     const allowlistDecision = evaluateExecutionAllowlist(executionPolicy, {
+       driver: environment.driver,
+       provider:
 diff --git a/server/src/services/remote-workspaces.ts b/server/src/services/remote-workspaces.ts
 index d1dbb261e..8c7c2ec10 100644
 --- a/server/src/services/remote-workspaces.ts

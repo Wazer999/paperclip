@@ -422,6 +422,34 @@ describe("selectHeartbeatEnvironment", () => {
     expect(result.selectedEnvironmentForConfig).toBe(k8sEnv);
   });
 
+  it.each(["openclaw_gateway", "http", "hermes_gateway", "cursor_cloud", "headless"])(
+    "keeps %s on its network path even when a saved sandbox is selected",
+    async (adapterType) => {
+      const localEnv = makeEnvironment({ id: "env-local", driver: "local" });
+      const settings = makeInstanceSettings({ executionMode: "kubernetes" });
+      const findKubernetesEnvironment = vi.fn(async () => null);
+      const result = await selectHeartbeatEnvironment(makeFakeDb(), makeBaseInput({
+        agent: { adapterType, defaultEnvironmentId: "env-k8s" },
+        services: {
+          environmentsSvc: {
+            ensureLocalEnvironment: vi.fn(async () => localEnv),
+            findManagedSandboxEnvironment: vi.fn(async () => null),
+            findKubernetesEnvironment,
+            ensureKubernetesEnvironment: vi.fn(async () => localEnv),
+            getById: vi.fn(async () => null),
+            getLeaseById: vi.fn(async () => null),
+          },
+          instanceSettings: {
+            get: vi.fn(async () => settings),
+            getExperimental: vi.fn(async () => settings.experimental as never),
+          },
+        },
+      }));
+      expect(result.selectedEnvironmentForConfig).toBe(localEnv);
+      expect(findKubernetesEnvironment).not.toHaveBeenCalled();
+    },
+  );
+
   it("overlaps admitted recovery lease lookup in Wave 1 and fails closed on binding mismatch", async () => {
     const db = makeFakeDb();
     const localEnv = makeEnvironment({ id: "env-local", driver: "local" });
