@@ -35,6 +35,7 @@ export async function createScopedNetworkEgressPolicy(input: {
   workloadName: string;
   ownerReference: Record<string, unknown>;
   grant: ScopedNetworkEgressGrant;
+  selfHosted?: boolean;
 }): Promise<string | null> {
   if (input.grant.allowFqdns.length === 0 && input.grant.allowCidrs.length === 0) return null;
   const suffix = "-egress";
@@ -50,8 +51,11 @@ export async function createScopedNetworkEgressPolicy(input: {
       egressAllowFqdns: input.grant.allowFqdns,
       egressAllowCidrs: input.grant.allowCidrs,
       name,
-      endpointSelector: { "paperclip.io/run-id": input.runId },
+      endpointSelector: input.selfHosted
+        ? { "paperclip.io/sandbox-name": input.workloadName }
+        : { "paperclip.io/run-id": input.runId },
       includeBaseRules: false,
+      includeScopedDns: input.selfHosted,
       ownerReferences: [input.ownerReference],
     });
     await input.clients.custom.createNamespacedCustomObject({
@@ -77,30 +81,15 @@ export async function createScopedNetworkEgressPolicy(input: {
   return name;
 }
 
-export async function createScopedNetworkEgressPolicyOrReleaseWorkload(
-  input: Parameters<typeof createScopedNetworkEgressPolicy>[0],
-  releaseWorkload: () => Promise<void>,
-): Promise<string | null> {
-  try {
-    return await createScopedNetworkEgressPolicy(input);
-  } catch (policyError) {
-    try {
-      await releaseWorkload();
-    } catch (releaseError) {
-      throw new AggregateError(
-        [policyError, releaseError],
-        "Failed to create scoped network egress policy and release its workload",
-      );
-    }
-    throw policyError;
-  }
-}
-
-export function appendNetworkEgressDenyHint(stderr: string, grant: ScopedNetworkEgressGrant): string {
+export function appendNetworkEgressDenyHint(stderr: string, grant: ScopedNetworkEgressGrant, selfHosted?: boolean): string {
   if (!/(could not resolve host|network is unreachable|connection timed out|failed to connect|temporary failure in name resolution)/i.test(stderr)) {
     return stderr;
   }
   const allowed = [...grant.allowFqdns, ...grant.allowCidrs];
+  if (selfHosted) {
+    const detail = allowed.length ? ` Allowed DNS names: ${allowed.join(", ")}.` : "";
+    return `${stderr.trimEnd()}\nCheck the administrator-configured Kubernetes egress policy.${detail}\n`;
+  }
   const detail = allowed.length > 0 ? ` Current task grant: ${allowed.join(", ")}.` : " No task-scoped destinations are granted.";
   return `${stderr.trimEnd()}\nPaperclip network policy denied or could not route this request.${detail} Request access through ${NETWORK_EGRESS_GRANT_PATH}.\n`;
 }

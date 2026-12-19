@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { selfHostedSchema } from "./self-hosted.js";
 import { adapterRegistrySchema } from "./adapter-registry.js";
 import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
 
@@ -6,8 +7,10 @@ const cidrRegex = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
 
 export const kubernetesProviderConfigSchema = z
   .object({
+    selfHosted: selfHostedSchema.optional(),
     inCluster: z.boolean().default(false),
     kubeconfig: z.string().optional(),
+    timeoutMs: z.number().int().positive().optional(),
 
     namespacePrefix: z.string().regex(/^[a-z0-9-]{1,32}$/).default("paperclip-"),
     companySlug: z.string().regex(/^[a-z0-9-]{1,32}$/).optional(),
@@ -23,7 +26,7 @@ export const kubernetesProviderConfigSchema = z
     defaultResources: z
       .object({
         requests: z.object({ cpu: z.string(), memory: z.string() }).partial().optional(),
-        limits: z.object({ cpu: z.string(), memory: z.string() }).partial().optional(),
+        limits: z.object({ cpu: z.string(), memory: z.string(), "ephemeral-storage": z.string() }).partial().optional(),
       })
       .optional(),
 
@@ -67,6 +70,15 @@ export const kubernetesProviderConfigSchema = z
      */
     backend: z.enum(["sandbox-cr", "job"]).default("sandbox-cr"),
   })
+  .refine((cfg) => !cfg.selfHosted || (
+    cfg.backend === "sandbox-cr" && cfg.egressMode === "cilium" && !cfg.companySlug &&
+    cfg.namespacePrefix === "paperclip-" && !cfg.egressAllowCidrs.length
+  ), "Self-hosted agents require sandbox-cr, Cilium and per-company provisioning")
+  .refine((cfg) => !cfg.selfHosted || (cfg.adapters ? cfg.adapters.length > 0 : Boolean(cfg.selfHosted.image)),
+    "Self-hosted agents require an adapter registry or a legacy runtime image")
+  .refine((cfg) => !cfg.selfHosted || !cfg.adapters ||
+    new Set(cfg.adapters.map((entry) => entry.adapterType)).size === cfg.adapters.length,
+    "Self-hosted adapter types must be unique")
   .refine(
     (cfg) => cfg.inCluster || cfg.kubeconfig,
     {
@@ -82,6 +94,10 @@ export function parseKubernetesProviderConfig(input: unknown): KubernetesProvide
 }
 
 export interface KubernetesLeaseMetadata {
+  remoteCwd?: string;
+  restorePackages?: true;
+  providerWarmIdleTimeoutMs?: number;
+  warmCompatibility?: string;
   namespace: string;
   /** Name of the workload resource (Job name for job backend, Sandbox CR name for sandbox-cr backend). */
   jobName: string;

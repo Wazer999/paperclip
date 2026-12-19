@@ -1,3 +1,5 @@
+import { PACKAGE_RESTORE_EXIT_CODE, PACKAGE_RESTORE_READY_FILE } from "./self-hosted.js";
+
 /**
  * Builds a kubernetes-sigs/agent-sandbox Sandbox CR manifest.
  *
@@ -17,6 +19,9 @@
  */
 
 export interface BuildSandboxCrManifestInput {
+  storage?: ReturnType<typeof import("./self-hosted.js").resolveStorage>;
+  packageStartup?: { aptUpdateTimeoutSec: number; aptRestoreTimeoutSec: number; aptCacheMaxMiB: number };
+  shutdownTime?: string;
   namespace: string;
   sandboxName: string;
   adapterType: string;
@@ -45,16 +50,21 @@ export function buildSandboxCrManifest(
     metadata: {
       name: input.sandboxName,
       namespace: input.namespace,
-      labels: { ...input.labels },
+      labels: {
+        ...input.labels,
+        ...(input.packageStartup ? { "paperclip.io/restore-packages": "true" } : {}),
+      },
       // No ownerReferences: paperclip-server is out-of-cluster. Release is
       // explicit delete.
     },
     spec: {
+      ...(input.shutdownTime ? { shutdownTime: input.shutdownTime, shutdownPolicy: "Delete" } : {}),
       podTemplate: {
         metadata: {
           labels: podLabels,
         },
         spec: {
+          ...(input.storage ? { hostUsers: false, enableServiceLinks: false } : {}),
           serviceAccountName: input.serviceAccountName,
           // Agent containers call back to paperclip-server via HTTPS egress;
           // they never call the Kubernetes API, so mounting an SA token is
@@ -94,8 +104,20 @@ export function buildSandboxCrManifest(
                 "--",
                 "/bin/sh",
                 "-c",
-                "sleep infinity",
+                input.packageStartup
+                  ? [
+                      `test "$(sudo -n /usr/local/bin/paperclip-apt-state version)" = 2 || { echo 'APT state requires an image derived from pc-agent:4' >&2; exit ${PACKAGE_RESTORE_EXIT_CODE}; }`,
+                      `sudo -n /usr/local/bin/paperclip-apt-state restore ${input.packageStartup.aptUpdateTimeoutSec} ${input.packageStartup.aptRestoreTimeoutSec} ${input.packageStartup.aptCacheMaxMiB} || exit ${PACKAGE_RESTORE_EXIT_CODE}`,
+                      "exec sleep infinity",
+                    ].join("; ")
+                  : "sleep infinity",
               ],
+              ...(input.packageStartup ? {
+                readinessProbe: {
+                  exec: { command: ["/usr/bin/test", "-f", PACKAGE_RESTORE_READY_FILE] },
+                  periodSeconds: 2,
+                },
+              } : {}),
               // HOME must point at a writable mount; the image's default
                // HOME=/home/node is inside the readOnly root filesystem.
                // Claude (and most agent runtimes) silently exit with code 0
@@ -106,21 +128,27 @@ export function buildSandboxCrManifest(
                 runAsNonRoot: true,
                 runAsUser: 1000,
                 runAsGroup: 1000,
-                readOnlyRootFilesystem: true,
-                allowPrivilegeEscalation: false,
-                capabilities: { drop: ["ALL"] },
+                readOnlyRootFilesystem: !input.storage,
+                allowPrivilegeEscalation: !!input.storage,
+                capabilities: input.storage
+                  ? { drop: ["ALL"], add: ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SYS_CHROOT", "SETFCAP"] }
+                  : { drop: ["ALL"] },
               },
               resources: {
                 requests: input.resources.requests ?? {
                   cpu: "250m",
                   memory: "512Mi",
                 },
-                limits: input.resources.limits ?? {
+                limits: input.storage ? {
+                  cpu: "1", memory: "1Gi", "ephemeral-storage": "1Gi", ...input.resources.limits,
+                } : input.resources.limits ?? {
                   cpu: "2",
                   memory: "4Gi",
                 },
               },
-              volumeMounts: [
+              volumeMounts: input.storage ? [
+                ...input.storage.mounts, { name: "tmp", mountPath: "/tmp" },
+              ] : [
                 { name: "workspace", mountPath: "/workspace" },
                 { name: "home", mountPath: "/home/paperclip" },
                 { name: "cache", mountPath: "/home/paperclip/.cache" },
@@ -128,7 +156,9 @@ export function buildSandboxCrManifest(
               ],
             },
           ],
-          volumes: [
+          volumes: input.storage ? [
+            ...input.storage.volumes, { name: "tmp", emptyDir: {} },
+          ] : [
             { name: "workspace", emptyDir: { sizeLimit: "8Gi" } },
             { name: "home", emptyDir: { sizeLimit: "1Gi" } },
             { name: "cache", emptyDir: { sizeLimit: "1Gi" } },

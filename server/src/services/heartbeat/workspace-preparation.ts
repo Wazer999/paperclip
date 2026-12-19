@@ -89,6 +89,7 @@ import {
   resolveEffectiveWorkspaceStrategyType,
 } from "../execution-workspace-policy.js";
 import { evaluateExecutionAllowlist, isHostExecutionTargetDeniedByPolicy } from "../execution-allowlist.js";
+import { createEffectiveRunConfigFingerprints } from "../effective-run-config-fingerprints.js";
 import { unprocessable } from "../../errors.js";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import type { Db, agents } from "@paperclipai/db";
@@ -842,6 +843,18 @@ async function prepareHeartbeatWorkspaceLocked(
   if (priorVerificationLease && (!priorVerificationLease.releasedAt || priorVerificationLease.cleanupStatus !== "success"))
     await releaseVerificationLease(priorVerificationLease.id);
   const retryCandidate = input.task.retryWorkspaceCandidate;
+  const leaseContextFingerprint = selectedEnvironmentForConfig?.config.reuseLease === true
+    ? createEffectiveRunConfigFingerprints({
+        lease: {
+          adapterConfig: agent.adapterConfig,
+          runtimeConfig: agent.runtimeConfig,
+          credentialIdentity: input.config.managedAiCredentialIdentity,
+          workspaceConfig: configSnapshot,
+          trustMode: trustPreset.kind,
+        },
+        secretManifest,
+      }).leaseFingerprint.fingerprint
+    : undefined;
   const environmentAcquisitionInput = (
     persistedExecutionWorkspace: Parameters<typeof envOrchestrator.acquireForRun>[0]["persistedExecutionWorkspace"],
     projectId: string | null,
@@ -852,6 +865,7 @@ async function prepareHeartbeatWorkspaceLocked(
     localEnvironmentId: localEnvironment.id,
     adapterType: agent.adapterType,
     adapterConfig: parseObject(agent.adapterConfig),
+    leaseContextFingerprint,
     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,

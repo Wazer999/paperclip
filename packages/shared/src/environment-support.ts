@@ -87,6 +87,7 @@ const REMOTE_MANAGED_ADAPTERS = new Set<AgentAdapterType>([
   "kimi_local",
   "opencode_local",
   "pi_local",
+  "process",
 ]);
 
 export function adapterSupportsRemoteManagedEnvironments(adapterType: string): boolean {
@@ -95,6 +96,7 @@ export function adapterSupportsRemoteManagedEnvironments(adapterType: string): b
 
 export function supportedEnvironmentDriversForAdapter(adapterType: string): EnvironmentDriver[] {
   if (adapterType === "paperclip_runner") return ["local", "ssh", "sandbox", "plugin"];
+  if (adapterType === "process") return ["local", "sandbox"];
   return adapterSupportsRemoteManagedEnvironments(adapterType)
     ? ["local", "ssh", "sandbox"]
     : ["local"];

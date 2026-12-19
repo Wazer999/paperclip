@@ -11,6 +11,11 @@ import {
 } from "./environment-support.js";
 
 describe("isSandboxProviderSupportedForAdapter", () => {
+  it("allows Process adapters to execute in a sandbox", () => {
+    expect(supportedEnvironmentDriversForAdapter("process")).toEqual(["local", "sandbox"]);
+    expect(isSandboxProviderSupportedForAdapter("process", "kubernetes", ["kubernetes"])).toBe(true);
+  });
+
   it("treats Paperclip Runner as a remote-managed adapter", () => {
     expect(adapterSupportsRemoteManagedEnvironments("paperclip_runner")).toBe(true);
     expect(supportedEnvironmentDriversForAdapter("paperclip_runner")).toEqual([

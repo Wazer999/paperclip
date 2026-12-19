@@ -6,6 +6,7 @@ export interface BuildCiliumNetworkPolicyInput {
   name?: string;
   endpointSelector?: Record<string, string>;
   includeBaseRules?: boolean;
+  includeScopedDns?: boolean;
   ownerReferences?: Record<string, unknown>[];
 }
 
@@ -16,7 +17,9 @@ export interface BuildCiliumNetworkPolicyInput {
 export function buildCiliumNetworkPolicyManifest(input: BuildCiliumNetworkPolicyInput): Record<string, unknown> {
   const egress: Record<string, unknown>[] = [];
 
-  if (input.includeBaseRules !== false) egress.push({
+  const baseRules = input.includeBaseRules !== false;
+  const dnsNames = input.egressAllowFqdns.map((fqdn) => ({ matchName: fqdn }));
+  if (baseRules || (input.includeScopedDns && dnsNames.length > 0)) egress.push({
     toEndpoints: [
       { matchLabels: { "k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns" } },
     ],
@@ -26,19 +29,19 @@ export function buildCiliumNetworkPolicyManifest(input: BuildCiliumNetworkPolicy
           { port: "53", protocol: "UDP" },
           { port: "53", protocol: "TCP" },
         ],
-        rules: { dns: [{ matchPattern: "*" }] },
+        rules: { dns: baseRules ? [{ matchPattern: "*" }] : dnsNames },
       },
     ],
   });
 
   if (input.egressAllowFqdns.length > 0) {
     egress.push({
-      toFQDNs: input.egressAllowFqdns.map((fqdn) => ({ matchName: fqdn })),
+      toFQDNs: dnsNames,
       toPorts: [{ ports: [{ port: "443", protocol: "TCP" }] }],
     });
   }
 
-  if (input.includeBaseRules !== false) egress.push({
+  if (baseRules) egress.push({
     toEndpoints: [
       {
         matchLabels: {

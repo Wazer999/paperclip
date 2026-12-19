@@ -100,6 +100,18 @@ suite("warm sandbox expiry", () => {
     expect(await nextWarmSandboxStopAt(db)).toBeNull();
   });
 
+  it("uses a provider's idle window without the native runner grace period", async () => {
+    const leaseId = await warmRetained({ releasedAgoMs: 12_000, windowMs: 5 * MINUTE });
+    const lease = await row(leaseId);
+    await db.update(environmentLeases).set({ metadata: {
+      ...lease.metadata, providerWarmIdleTimeoutMs: 15_000,
+    } }).where(eq(environmentLeases.id, leaseId));
+    const deadline = lease.lastUsedAt.getTime() + 15_000;
+    expect(await nextWarmSandboxStopAt(db)).toBe(deadline);
+    expect(await stopWarmSandboxesPastWindow(db, new Date(deadline - 1))).toEqual({ stopping: 0 });
+    expect(await stopWarmSandboxesPastWindow(db, new Date(deadline))).toEqual({ stopping: 1 });
+  });
+
   it("leaves the host's idle close of the warm runner time to finish before stopping its sandbox", async () => {
     const closing = await warmRetained({ releasedAgoMs: 5 * MINUTE + 3_000, windowMs: 5 * MINUTE });
     const before = await row(closing);

@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { wrapCommandWithEnv } from "../../src/pod-exec.js";
 
 describe("wrapCommandWithEnv", () => {
+  it("uses the supplied working directory even without environment overrides", () => {
+    expect(wrapCommandWithEnv(["pwd"], {}, "/workspace/it's here")).toEqual([
+      "/bin/sh", "-c", "cd -- '/workspace/it'\\''s here' && exec 'pwd'",
+    ]);
+  });
   it("returns the command unchanged when there is no env", () => {
     expect(wrapCommandWithEnv(["opencode", "run"], undefined)).toEqual(["opencode", "run"]);
     expect(wrapCommandWithEnv(["opencode", "run"], {})).toEqual(["opencode", "run"]);

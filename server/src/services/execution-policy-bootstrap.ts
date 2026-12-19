@@ -115,6 +115,8 @@ export function parseExecutionPolicyBootstrapEnv(
 
   const rpcTimeoutMs = parsePositiveIntMs(env.PAPERCLIP_K8S_RPC_TIMEOUT_MS);
   if (rpcTimeoutMs !== undefined) kubernetesConfig.timeoutMs = rpcTimeoutMs;
+  const reuseLease = parseBool(env.PAPERCLIP_K8S_REUSE_LEASE);
+  if (reuseLease !== undefined) kubernetesConfig.reuseLease = reuseLease;
 
   const adapterType = env.PAPERCLIP_K8S_ADAPTER_TYPE?.trim();
   if (adapterType) kubernetesConfig.adapterType = adapterType;

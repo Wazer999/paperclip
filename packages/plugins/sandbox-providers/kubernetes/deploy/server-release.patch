@@ -1,0 +1,552 @@
+diff --git a/packages/shared/src/environment-support.ts b/packages/shared/src/environment-support.ts
+index af4c24d4b..c7e83b516 100644
+--- a/packages/shared/src/environment-support.ts
++++ b/packages/shared/src/environment-support.ts
+@@ -87,6 +87,7 @@ const REMOTE_MANAGED_ADAPTERS = new Set<AgentAdapterType>([
+   "kimi_local",
+   "opencode_local",
+   "pi_local",
++  "process",
+ ]);
+ 
+ export function adapterSupportsRemoteManagedEnvironments(adapterType: string): boolean {
+@@ -95,6 +96,7 @@ export function adapterSupportsRemoteManagedEnvironments(adapterType: string): b
+ 
+ export function supportedEnvironmentDriversForAdapter(adapterType: string): EnvironmentDriver[] {
+   if (adapterType === "paperclip_runner") return ["local", "ssh", "sandbox", "plugin"];
++  if (adapterType === "process") return ["local", "sandbox"];
+   return adapterSupportsRemoteManagedEnvironments(adapterType)
+     ? ["local", "ssh", "sandbox"]
+     : ["local"];
+diff --git a/server/src/adapters/process/execute.ts b/server/src/adapters/process/execute.ts
+index 2c9fc5dac..50c3101b2 100644
+--- a/server/src/adapters/process/execute.ts
++++ b/server/src/adapters/process/execute.ts
+@@ -1,6 +1,12 @@
+ import { mkdtemp, writeFile, rm } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
++import {
++  adapterExecutionTargetRemoteCwd,
++  readAdapterExecutionTarget,
++  resolveAdapterExecutionTargetCommandForLogs,
++  runAdapterExecutionTargetProcess,
++} from "@paperclipai/adapter-utils/execution-target";
+ import type { AdapterExecutionContext, AdapterExecutionResult } from "../types.js";
+ import {
+   asString,
+@@ -25,7 +31,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
+       // that the already-created process did no billable work.
+       spawned = true;
+       await ctx.onSpawn?.(meta);
+-    } });
++    } }, () => { spawned = true; });
+   } catch (error) {
+     if (spawned) throw error;
+     return { exitCode: 1, signal: null, timedOut: false,
+@@ -35,13 +41,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
+   }
+ }
+ 
+-async function executeProcess(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
++async function executeProcess(ctx: AdapterExecutionContext, onRemoteDispatch: () => void): Promise<AdapterExecutionResult> {
+   const { runId, agent, config, onLog, onMeta, authToken } = ctx;
+   const command = asString(config.command, "");
+   if (!command) throw new Error("Process adapter missing command");
+ 
+   const args = asStringArray(config.args);
+-  const cwd = asString(config.cwd, process.cwd());
++  const target = readAdapterExecutionTarget({
++    executionTarget: ctx.executionTarget,
++    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
++  });
++  if (ctx.executionTarget && !target) throw new Error("Process adapter could not resolve its execution target");
++  const localCwd = asString(config.cwd, process.cwd());
++  const cwd = adapterExecutionTargetRemoteCwd(target, localCwd);
+   const envConfig = parseObject(config.env);
+   const env: Record<string, string> = {
+     ...buildPaperclipEnv(agent, ctx.agentIdentity),
+@@ -62,8 +74,11 @@ async function executeProcess(ctx: AdapterExecutionContext): Promise<AdapterExec
+   // the child env is built inside runChildProcess from
+   // sanitizeInheritedPaperclipEnv(process.env) + env, so a PAPERCLIP_API_KEY
+   // on the server process never reaches the child.
+-  const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+-  const resolvedCommand = await resolveCommandForLogs(command, cwd, runtimeEnv);
++  const remote = target?.kind === "remote";
++  const runtimeEnv = remote ? env : ensurePathInEnv({ ...process.env, ...env });
++  const resolvedCommand = remote
++    ? await resolveAdapterExecutionTargetCommandForLogs(command, target, cwd, runtimeEnv)
++    : await resolveCommandForLogs(command, cwd, runtimeEnv);
+   const loggedEnv = buildInvocationEnvForLogs(env, {
+     runtimeEnv,
+     includeRuntimeKeys: ["HOME"],
+@@ -89,15 +104,36 @@ async function executeProcess(ctx: AdapterExecutionContext): Promise<AdapterExec
+   env.PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE = "";
+   let proc: Awaited<ReturnType<typeof runChildProcess>>;
+   try {
+-    if (typeof instructions.text === "string" && instructions.text) {
+-      instructionsDirectory = await mkdtemp(join(tmpdir(), "paperclip-connection-instructions-"));
+-      const instructionsFile = join(instructionsDirectory, "instructions.json");
+-      await writeFile(instructionsFile, JSON.stringify(instructions), { mode: 0o600 });
+-      env.PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE = instructionsFile;
++    if (remote) {
++      // Prepare and remove the instructions inside the same command session.
++      // Pass their contents over stdin so they stay out of exec arguments.
++      const instructionBody = typeof instructions.text === "string" && instructions.text
++        ? JSON.stringify(instructions) : undefined;
++      const script = [
++        "set -eu",
++        'directory=$(mktemp -d)',
++        "trap 'rm -rf -- \"$directory\"' EXIT",
++        'export PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE="$directory/instructions.json"',
++        `head -c ${Buffer.byteLength(instructionBody ?? "")} > "$PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE"`,
++        '"$@"',
++      ].join("\n");
++      onRemoteDispatch();
++      proc = await runAdapterExecutionTargetProcess(
++        runId, target, instructionBody ? "/bin/sh" : command,
++        instructionBody ? ["-c", script, "paperclip", command, ...args] : args,
++        { cwd, env, timeoutSec, graceSec, onLog, stdin: instructionBody },
++      );
++    } else {
++      if (typeof instructions.text === "string" && instructions.text) {
++        instructionsDirectory = await mkdtemp(join(tmpdir(), "paperclip-connection-instructions-"));
++        const instructionsFile = join(instructionsDirectory, "instructions.json");
++        await writeFile(instructionsFile, JSON.stringify(instructions), { mode: 0o600 });
++        env.PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE = instructionsFile;
++      }
++      proc = await runChildProcess(runId, command, args, {
++        cwd, env, timeoutSec, graceSec, onLog, onSpawn: ctx.onSpawn,
++      });
+     }
+-    proc = await runChildProcess(runId, command, args, {
+-      cwd, env, timeoutSec, graceSec, onLog, onSpawn: ctx.onSpawn,
+-    });
+   } finally {
+     if (instructionsDirectory) await rm(instructionsDirectory, { recursive: true, force: true });
+   }
+diff --git a/server/src/adapters/process/test.ts b/server/src/adapters/process/test.ts
+index df0521c8d..f3a7fed30 100644
+--- a/server/src/adapters/process/test.ts
++++ b/server/src/adapters/process/test.ts
+@@ -3,11 +3,14 @@ import type {
+   AdapterEnvironmentTestContext,
+   AdapterEnvironmentTestResult,
+ } from "../types.js";
++import {
++  adapterExecutionTargetRemoteCwd,
++  ensureAdapterExecutionTargetCommandResolvable,
++  ensureAdapterExecutionTargetDirectory,
++} from "@paperclipai/adapter-utils/execution-target";
+ import {
+   asString,
+   parseObject,
+-  ensureAbsoluteDirectory,
+-  ensureCommandResolvable,
+   ensurePathInEnv,
+ } from "../utils.js";
+ 
+@@ -23,7 +26,8 @@ export async function testEnvironment(
+   const checks: AdapterEnvironmentCheck[] = [];
+   const config = parseObject(ctx.config);
+   const command = asString(config.command, "");
+-  const cwd = asString(config.cwd, process.cwd());
++  const target = ctx.executionTarget;
++  const cwd = adapterExecutionTargetRemoteCwd(target, asString(config.cwd, process.cwd()));
+ 
+   if (!command) {
+     checks.push({
+@@ -41,7 +45,7 @@ export async function testEnvironment(
+   }
+ 
+   try {
+-    await ensureAbsoluteDirectory(cwd);
++    await ensureAdapterExecutionTargetDirectory("process-probe", target, cwd, { cwd, env: {} });
+     checks.push({
+       code: "process_cwd_valid",
+       level: "info",
+@@ -62,9 +66,9 @@ export async function testEnvironment(
+     for (const [key, value] of Object.entries(envConfig)) {
+       if (typeof value === "string") env[key] = value;
+     }
+-    const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
++    const runtimeEnv = target?.kind === "remote" ? env : ensurePathInEnv({ ...process.env, ...env });
+     try {
+-      await ensureCommandResolvable(command, cwd, runtimeEnv);
++      await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+       checks.push({
+         code: "process_command_resolvable",
+         level: "info",
+diff --git a/server/src/adapters/registry.ts b/server/src/adapters/registry.ts
+index eb047a7a0..32f530bfe 100644
+--- a/server/src/adapters/registry.ts
++++ b/server/src/adapters/registry.ts
+@@ -1072,6 +1072,13 @@ function registerBuiltInAdapters() {
+ 
+ registerBuiltInAdapters();
+ 
++const outboundServiceAdapters = new Set([httpAdapter, openclawGatewayAdapter, hermesGatewayAdapter, cursorCloudAdapter, headlessAdapter]);
++
++export function adapterStartsNoHostProcess(type: string): boolean {
++  const adapter = findActiveServerAdapter(type);
++  return adapter !== null && outboundServiceAdapters.has(adapter);
++}
++
+ // ---------------------------------------------------------------------------
+ // Load external adapter plugins (e.g. droid_local)
+ //
+diff --git a/server/src/routes/agents.ts b/server/src/routes/agents.ts
+index 0248424f2..d4105bbdd 100644
+--- a/server/src/routes/agents.ts
++++ b/server/src/routes/agents.ts
+@@ -3463,6 +3463,7 @@ export function agentRoutes(
+           ? savedAgent?.defaultEnvironmentId
+           : asNonEmptyString(req.body.environmentId),
+         aiBinding?.provider === "github",
++        type,
+       );
+       // Fail closed on a foreign environment before any secret resolution, env
+       // merge, target resolution, sandbox lease, or adapter test runs. The
+diff --git a/server/src/services/agent-environment-test.ts b/server/src/services/agent-environment-test.ts
+index 9a1f8859a..346c4ec52 100644
+--- a/server/src/services/agent-environment-test.ts
++++ b/server/src/services/agent-environment-test.ts
+@@ -1,3 +1,4 @@
++import { adapterStartsNoHostProcess } from "../adapters/registry.js";
+ import { join } from "node:path";
+ import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
+ import { pluginRunnerAiConnectionRequiredTestResult } from "./plugin-runner-ai-connection.js";
+@@ -46,10 +47,13 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
+   // A null agent override inherits the instance default, just like dispatch.
+   // Resolve this before secrets or probes so a default remote environment can
+   // never accidentally validate the account on the control-plane host.
+-  async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, copilot = false) {
+-    if (copilot && (await instanceSettings.getGeneral()).executionMode === "kubernetes") {
++  async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, copilot = false, adapterType?: string) {
++    if ((await instanceSettings.getGeneral()).executionMode === "kubernetes") {
++      if (adapterType && adapterStartsNoHostProcess(adapterType)) return null;
+       const kubernetes = await environmentsSvc.findKubernetesEnvironment(companyId);
+-      if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
++      if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", {
++        code: copilot ? "copilot_environment_unavailable" : "kubernetes_environment_unavailable",
++      });
+       return kubernetes.id;
+     }
+     if (environmentId) return environmentId;
+diff --git a/server/src/services/agent-harness-verification.ts b/server/src/services/agent-harness-verification.ts
+index 58883d98f..dc7fe74c9 100644
+--- a/server/src/services/agent-harness-verification.ts
++++ b/server/src/services/agent-harness-verification.ts
+@@ -119,7 +119,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
+     if (binding || usesCloudTrial) config = { ...config, env: stripAiAuthBindings(config.env) };
+     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
+     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
+-    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
++    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot", agent.adapterType);
+     if (environmentId) {
+       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
+       const environment = await environments.getById(environmentId);
+diff --git a/server/src/services/environment-execution-target.ts b/server/src/services/environment-execution-target.ts
+index 50b835378..c8b3e5db4 100644
+--- a/server/src/services/environment-execution-target.ts
++++ b/server/src/services/environment-execution-target.ts
+@@ -1,7 +1,7 @@
+ import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
+ import type { Db } from "@paperclipai/db";
+ import type { Environment, EnvironmentLease } from "@paperclipai/shared";
+-import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
++import { isEnvironmentDriverSupportedForAdapter } from "@paperclipai/shared";
+ import {
+   adapterExecutionTargetToRemoteSpec,
+   type AdapterExecutionTarget,
+@@ -295,7 +295,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
+     // Keep this gate in lockstep with the shared capability metadata that the
+     // environment selector and capabilities API expose; a drift here lets the
+     // UI offer environments the runtime then refuses.
+-    if (!adapterSupportsRemoteManagedEnvironments(input.adapterType)) {
++    if (!isEnvironmentDriverSupportedForAdapter(input.adapterType, "sandbox")) {
+       return null;
+     }
+ 
+@@ -672,8 +672,8 @@ export async function resolveEnvironmentExecutionTarget(input: {
+   }
+ 
+   if (
+-    !adapterSupportsRemoteManagedEnvironments(input.adapterType) ||
+-    input.environment.driver !== "ssh"
++    input.environment.driver !== "ssh" ||
++    !isEnvironmentDriverSupportedForAdapter(input.adapterType, "ssh")
+   ) {
+     return null;
+   }
+diff --git a/server/src/services/environment-run-orchestrator.ts b/server/src/services/environment-run-orchestrator.ts
+index 882da4b22..fb2c7d327 100644
+--- a/server/src/services/environment-run-orchestrator.ts
++++ b/server/src/services/environment-run-orchestrator.ts
+@@ -308,6 +308,7 @@ export function environmentRunOrchestrator(
+     localEnvironmentId: string;
+     adapterType: string;
+     adapterConfig?: Record<string, unknown>;
++    leaseContextFingerprint?: string;
+     admittedLifecycleMode?: "warm" | "per_turn";
+     managedAiCredentialIdentity?: string;
+     issueId: string | null;
+@@ -391,6 +392,7 @@ export function environmentRunOrchestrator(
+       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
+       adapterType: input.adapterType ?? null,
+       warmRunnerIdleTimeoutMs,
++      leaseContextFingerprint: input.leaseContextFingerprint,
+       runnerReconnectGraceMs,
+     };
+     let leaseRecord: EnvironmentRuntimeLeaseRecord;
+@@ -434,6 +436,7 @@ export function environmentRunOrchestrator(
+         const resumed = await retryTransientResumeCall({ budgetMs: reattachResumeRetryBudgetMs, scope: "known_host",
+           call: timeoutMs => environmentRuntime.resumeRunLease({
+             environment, lease, requestedCwd: expected.remoteCwd, ...(timeoutMs !== undefined ? { timeoutMs } : {}),
++            ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+             ...(warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs } : {}),
+             ...(runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs } : {}),
+           }) }).catch((error: unknown) => {
+diff --git a/server/src/services/environment-runtime.ts b/server/src/services/environment-runtime.ts
+index 0c54189b9..f2dcddc34 100644
+--- a/server/src/services/environment-runtime.ts
++++ b/server/src/services/environment-runtime.ts
+@@ -529,6 +529,7 @@ export interface EnvironmentDriverAcquireInput {
+    * its idle auto-stop strictly after the host's warm idle window.
+    */
+   warmRunnerIdleTimeoutMs?: number;
++  leaseContextFingerprint?: string;
+   /**
+    * The run's remote runner reconnect grace when the run places a remote runner
+    * on the sandbox. Forwarded to the provider worker only (never to lease
+@@ -591,6 +592,7 @@ export interface EnvironmentDriverLeaseInput {
+ 
+ export interface EnvironmentDriverResumeInput extends EnvironmentDriverLeaseInput {
+   requestedCwd?: string;
++  leaseContextFingerprint?: string;
+   /** The run's warm runner idle window, forwarded to the provider worker only. */
+   warmRunnerIdleTimeoutMs?: number;
+   /** The run's remote runner reconnect grace, forwarded to the provider worker only. */
+@@ -1132,10 +1134,13 @@ async function waitForSettlingReusableLease(db: Db, input: {
+ }
+ 
+ function reusableLeaseCanBeResumed(input: {
+-  lease: Pick<EnvironmentLease, "status" | "heartbeatRunId" | "metadata">;
++  lease: Pick<EnvironmentLease, "status" | "heartbeatRunId" | "metadata" | "lastUsedAt">;
+   heartbeatRunId: string | null;
+ }): boolean {
+   if (abandonedWorkspaceFilesParked(input.lease)) return false;
++  const idleWindow = input.lease.metadata?.providerWarmIdleTimeoutMs;
++  if (input.lease.status === "retained" && typeof idleWindow === "number" && Number.isSafeInteger(idleWindow) &&
++      input.lease.lastUsedAt.getTime() + idleWindow <= Date.now()) return false;
+   if (input.lease.status === "released" || input.lease.status === "retained") return true;
+   return input.lease.status === "active" && input.heartbeatRunId !== null && input.lease.heartbeatRunId === input.heartbeatRunId;
+ }
+@@ -1844,13 +1849,15 @@ function createSandboxEnvironmentDriver(
+         // and whose status is not reusable so non-reusable, cleanup-pending,
+         // or terminal rows cannot be matched.
+         if (supportsReusableLeases && parsed.config.reuseLease && input.heartbeatRunId !== null
++          && input.requestedExpiresAt == null
+           && (input.executionWorkspaceId !== null || input.issueId !== null) && input.agentId !== null) {
+           await waitForSettlingReusableLease(db, { companyId: input.companyId, environmentId: input.environment.id,
+             executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
+             heartbeatRunId: input.heartbeatRunId });
+         }
+         const reusableCandidateLeases =
+           supportsReusableLeases &&
+           parsed.config.reuseLease &&
++          input.requestedExpiresAt == null &&
+           input.heartbeatRunId !== null &&
+           (input.executionWorkspaceId !== null || input.issueId !== null) &&
+@@ -1980,6 +1987,9 @@ function createSandboxEnvironmentDriver(
+                     config: workerConfig,
+                     providerLeaseId: reusableLease.providerLeaseId,
+                     leaseMetadata: reusableLease.metadata ?? undefined,
++                      ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
++                      ...(reusableLease.status === "active" && reusableLease.heartbeatRunId === input.heartbeatRunId
++                        ? { reattachActiveRun: true } : {}),
+                   },
+                   Math.min(
+                     configuredResumeTimeoutMs,
+@@ -2094,6 +2100,7 @@ function createSandboxEnvironmentDriver(
+                 // environment's default adapter image (a pi agent then runs in the
+                 // opencode image and the harness binary is missing at exec time).
+                 adapterType: input.adapterType ?? undefined,
++                  ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+                 ...(input.resolveSnapshotIdentity ? { resolveSnapshotIdentity: true } : {}),
+                 // Forward a caller deadline so the provider configures a provider-side
+                 // expiry at or before it and returns the real provider expiry.
+@@ -2826,6 +2833,8 @@ function createSandboxEnvironmentDriver(
+         driverKey: providerKey, companyId: input.lease.companyId, environmentId: input.environment.id,
+         issueId: input.lease.issueId, config, providerLeaseId: input.lease.providerLeaseId,
+         leaseMetadata: input.lease.metadata ?? undefined,
++        ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
++        ...(input.lease.status === "active" ? { reattachActiveRun: true } : {}),
+         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
+       }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY));
+       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
+@@ -4171,6 +4179,7 @@ export function environmentRuntimeService(
+       requestedExpiresAt?: Date | null;
+       /** The run's warm runner idle window, forwarded to the provider worker only. */
+       warmRunnerIdleTimeoutMs?: number;
++      leaseContextFingerprint?: string;
+       /** The run's remote runner reconnect grace, forwarded to the provider worker only. */
+       runnerReconnectGraceMs?: number;
+       /**
+@@ -4209,6 +4218,7 @@ export function environmentRuntimeService(
+         requestedExpiresAt: input.requestedExpiresAt ?? null,
+         assertCompanyBinding: input.assertCompanyBinding,
+         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
++        ...(input.leaseContextFingerprint ? { leaseContextFingerprint: input.leaseContextFingerprint } : {}),
+         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
+       });
+ 
+@@ -4325,8 +4335,19 @@ export function environmentRuntimeService(
+             }
+             continue;
+           }
++          const idleTimeout = leaseSnapshot.metadata?.providerWarmIdleTimeoutMs;
++          const providerPluginId = leaseSnapshot.metadata?.pluginId;
++          const providerWarm = providerResourceDisposition === undefined && status === "released" &&
++            !cancelActiveWork && leaseSnapshot.status === "active" &&
++            leaseSnapshot.leasePolicy === "reuse_by_environment" &&
++            typeof idleTimeout === "number" && Number.isSafeInteger(idleTimeout) && idleTimeout > 0 &&
++            typeof providerPluginId === "string" &&
++            options.pluginWorkerManager?.getWorker(providerPluginId)?.supportedMethods?.includes("environmentStopLease") &&
++            (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
++              eq(heartbeatRuns.id, heartbeatRunId), eq(heartbeatRuns.companyId, leaseSnapshot.companyId),
++            )))[0]?.status === "succeeded";
+           if (
+-            providerResourceDisposition === "keep_running" &&
++            (providerResourceDisposition === "keep_running" || providerWarm) &&
+             leaseSnapshot.leasePolicy === "reuse_by_environment"
+           ) {
+             const lease = await environmentsSvc.releaseLease(
+diff --git a/server/src/services/execution-policy-bootstrap.ts b/server/src/services/execution-policy-bootstrap.ts
+index a84288436..ed333631f 100644
+--- a/server/src/services/execution-policy-bootstrap.ts
++++ b/server/src/services/execution-policy-bootstrap.ts
+@@ -115,6 +115,8 @@ export function parseExecutionPolicyBootstrapEnv(
+ 
+   const rpcTimeoutMs = parsePositiveIntMs(env.PAPERCLIP_K8S_RPC_TIMEOUT_MS);
+   if (rpcTimeoutMs !== undefined) kubernetesConfig.timeoutMs = rpcTimeoutMs;
++  const reuseLease = parseBool(env.PAPERCLIP_K8S_REUSE_LEASE);
++  if (reuseLease !== undefined) kubernetesConfig.reuseLease = reuseLease;
+ 
+   const adapterType = env.PAPERCLIP_K8S_ADAPTER_TYPE?.trim();
+   if (adapterType) kubernetesConfig.adapterType = adapterType;
+diff --git a/server/src/services/heartbeat/environment-selection.ts b/server/src/services/heartbeat/environment-selection.ts
+index a93ed80d0..3c60fba5b 100644
+--- a/server/src/services/heartbeat/environment-selection.ts
++++ b/server/src/services/heartbeat/environment-selection.ts
+@@ -1,3 +1,4 @@
++import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
+ import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
+ import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
+ import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
+@@ -249,7 +250,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
+     instanceDefaultEnvironmentId:
+       resolvedInstanceSettings.defaultEnvironmentId ?? null,
+     localDefaultEnvironmentId: localEnvironment.id,
+-    managedSandboxOnly,
++    managedSandboxOnly: managedSandboxOnly && !adapterStartsNoHostProcess(agent.adapterType),
+     managedSandboxEnvironmentId: managedSandboxEnvironment?.id ?? null,
+   });
+   const effectiveExecutionWorkspaceMode: ReturnType<
+@@ -267,8 +268,11 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
+   const executionForcedToKubernetes =
+     isExecutionForcedToKubernetes(executionPolicy);
+   if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
+-  let selectedEnvironmentId = environmentResolution.environmentId;
+-  if (executionForcedToKubernetes && !providerApiPlacement) {
++  const startsNoHostProcess = adapterStartsNoHostProcess(agent.adapterType);
++  let selectedEnvironmentId = executionForcedToKubernetes && startsNoHostProcess && !admittedLease
++    ? localEnvironment.id
++    : environmentResolution.environmentId;
++  if (executionForcedToKubernetes && !providerApiPlacement && !startsNoHostProcess) {
+     let kubernetesEnvironment =
+       await environmentsSvc.findKubernetesEnvironment(agent.companyId);
+     if (!kubernetesEnvironment) {
+diff --git a/server/src/services/heartbeat/workspace-preparation.ts b/server/src/services/heartbeat/workspace-preparation.ts
+index 6ce11d44c..8852f7430 100644
+--- a/server/src/services/heartbeat/workspace-preparation.ts
++++ b/server/src/services/heartbeat/workspace-preparation.ts
+@@ -1,3 +1,5 @@
++import { createEffectiveRunConfigFingerprints } from "../effective-run-config-fingerprints.js";
++import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
+ import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } from "../native-runtime/remote-recovery-lease-mismatch.js";
+ import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
+ import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
+@@ -683,6 +685,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
+     }
+   }
+   const assertAllowedEnvironment = (environment: Environment) => {
++    if (adapterStartsNoHostProcess(agent.adapterType)) return;
+     const allowlistDecision = evaluateExecutionAllowlist(executionPolicy, {
+       driver: environment.driver,
+       provider:
+@@ -728,6 +731,18 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
+   if (priorVerificationLease && (!priorVerificationLease.releasedAt || priorVerificationLease.cleanupStatus !== "success"))
+     await releaseVerificationLease(priorVerificationLease.id);
+   const retryCandidate = input.task.retryWorkspaceCandidate;
++  const leaseContextFingerprint = selectedEnvironmentForConfig?.config.reuseLease === true
++    ? createEffectiveRunConfigFingerprints({
++        lease: {
++          adapterConfig: agent.adapterConfig,
++          runtimeConfig: agent.runtimeConfig,
++          credentialIdentity: input.config.managedAiCredentialIdentity,
++          workspaceConfig: configSnapshot,
++          trustMode: trustPreset.kind,
++        },
++        secretManifest,
++      }).leaseFingerprint.fingerprint
++    : undefined;
+   const environmentAcquisitionInput = (
+     persistedExecutionWorkspace: Parameters<typeof envOrchestrator.acquireForRun>[0]["persistedExecutionWorkspace"],
+     projectId: string | null,
+@@ -738,6 +753,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
+     localEnvironmentId: localEnvironment.id,
+     adapterType: agent.adapterType,
+     adapterConfig: parseObject(agent.adapterConfig),
++    leaseContextFingerprint,
+     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
+     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
+     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,
+diff --git a/server/src/services/remote-workspaces.ts b/server/src/services/remote-workspaces.ts
+index d1dbb261e..8c7c2ec10 100644
+--- a/server/src/services/remote-workspaces.ts
++++ b/server/src/services/remote-workspaces.ts
+@@ -15,7 +15,7 @@ import {
+   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
+ } from "@paperclipai/db";
+ import {
+-  adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
++  isEnvironmentDriverSupportedForAdapter, readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
+   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
+   type EnvironmentLease,
+ } from "@paperclipai/shared";
+@@ -101,7 +101,7 @@ function sameExportLocation(value: unknown, location: NonNullable<RemoteWorkspac
+ }
+ 
+ export function supportsSshRemoteWorkspace(adapterType: string, environmentDriver: string | null | undefined) {
+-  return environmentDriver === "ssh" && adapterSupportsRemoteManagedEnvironments(adapterType);
++  return environmentDriver === "ssh" && isEnvironmentDriverSupportedForAdapter(adapterType, "ssh");
+ }
+ 
+ export function supportsRemoteWorkspaceExecution(adapterType: string, environmentDriver: string | null | undefined) {
+diff --git a/server/src/services/warm-sandbox-expiry.ts b/server/src/services/warm-sandbox-expiry.ts
+index 4261d5350..72b749e37 100644
+--- a/server/src/services/warm-sandbox-expiry.ts
++++ b/server/src/services/warm-sandbox-expiry.ts
+@@ -54,7 +54,10 @@ export function warmWindowEndsAtSql() {
+   const window = sql`least(coalesce(
+     ${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`)},
+     ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS}), ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
+-  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
++  const providerWindow = positiveWindowSql(sql`${environmentLeases.metadata}->'providerWarmIdleTimeoutMs'`);
++  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 +
++    case when ${providerWindow} is not null then least(${providerWindow}, ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})
++      else (${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS}) end)`;
+ }
+ 
+ /**

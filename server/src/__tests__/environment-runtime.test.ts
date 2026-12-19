@@ -77,6 +77,7 @@ import { NATIVE_PREPARATION_FENCING_VERSION } from "../services/native-runtime/n
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { retireFullReusableSandbox } from "../services/full-reusable-sandbox.js";
+import { createEffectiveRunConfigFingerprints } from "../services/effective-run-config-fingerprints.js";
 
 const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ENVIRONMENT_RUNTIME_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalTestDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -1566,8 +1567,8 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(next.lease.metadata?.portableTaskCheckpointUnavailable).toBeUndefined();
   });
 
-  it.each(["same task", "different task", "different agent", "no task"])(
-    "scopes projectless reusable leases to their task and agent: %s", async (scenario) => {
+  it.each(["same task", "different task", "different agent", "different workspace", "no task", "mandatory deadline"])(
+    "scopes projectless reusable leases to their task, agent, and workspace: %s", async (scenario) => {
     const seeded = await seedReusablePluginSandboxLease();
     await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
     const issueId = randomUUID();
@@ -1581,9 +1582,10 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       id: nextAgentId, companyId: seeded.companyId, name: "Other agent", adapterType: "paperclip_runner",
     });
     let acquisitions = 0;
-    const call = vi.fn(async (_pluginId: string, method: string) => {
+    const call = vi.fn(async (_pluginId: string, method: string, params?: { requestedExpiresAt?: string }) => {
       if (method === "environmentAcquireLease") return {
         providerLeaseId: `projectless-${++acquisitions}`, metadata: { remoteCwd: "/workspace" },
+        expiresAt: params?.requestedExpiresAt,
       };
       if (method === "environmentResumeLease") return {
         providerLeaseId: "projectless-1", metadata: { remoteCwd: "/workspace" },
@@ -1595,10 +1597,16 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       isRunning: () => true, call,
       getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentStopLease", "environmentDestroyLease"] }),
     } as unknown as PluginWorkerManager });
+    const leaseContextFingerprint = createEffectiveRunConfigFingerprints({
+      lease: { adapterConfig: { model: "test-model" } },
+    }).leaseFingerprint.fingerprint;
     const first = await runtimeWithPlugin.acquireRunLease({
       companyId: seeded.companyId, environment: seeded.environment, issueId,
       agentId: seeded.agentId, heartbeatRunId: seeded.runId, persistedExecutionWorkspace: null,
+      leaseContextFingerprint,
     });
+    expect(call).toHaveBeenCalledWith(seeded.pluginId, "environmentAcquireLease",
+      expect.objectContaining({ leaseContextFingerprint }), expect.any(Number));
     expect(first.lease.metadata?.reusableSandboxLease).toMatchObject({
       projectlessIssueId: issueId, executionWorkspaceId: null, agentId: seeded.agentId,
     });
@@ -1607,6 +1615,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.insert(heartbeatRuns).values({
       id: nextRunId, companyId: seeded.companyId, agentId: nextAgentId, status: "running",
     });
+    const requestedExpiresAt = scenario === "mandatory deadline" ? new Date(Date.now() + 60_000) : undefined;
     if (scenario === "different task" || scenario === "different agent") {
       await expect(environmentService(db).acquireLease({
         companyId: seeded.companyId, environmentId: seeded.environment.id,
@@ -1620,12 +1629,20 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     const next = await runtimeWithPlugin.acquireRunLease({
       companyId: seeded.companyId, environment: seeded.environment,
       issueId: scenario === "no task" ? null : scenario === "different task" ? otherIssueId : issueId,
-      agentId: nextAgentId, heartbeatRunId: nextRunId, persistedExecutionWorkspace: null,
+      agentId: nextAgentId, heartbeatRunId: nextRunId,
+      persistedExecutionWorkspace: scenario === "different workspace"
+        ? { id: seeded.executionWorkspaceId, mode: "shared_workspace" }
+        : null,
+      leaseContextFingerprint,
+      requestedExpiresAt,
     });
     const shouldResume = scenario === "same task";
     expect(next.lease.providerLeaseId).toBe(shouldResume ? "projectless-1" : "projectless-2");
     expect(acquisitions).toBe(shouldResume ? 1 : 2);
     expect(call.mock.calls.filter((entry) => entry[1] === "environmentResumeLease")).toHaveLength(shouldResume ? 1 : 0);
+    if (shouldResume) expect(call).toHaveBeenCalledWith(seeded.pluginId, "environmentResumeLease",
+      expect.objectContaining({ leaseContextFingerprint }), expect.any(Number));
+    if (requestedExpiresAt) expect(next.lease.expiresAt).toEqual(requestedExpiresAt);
   });
 
   it.each(["pending", "inline", "foreign scope", "foreign environment", "foreign run", "malformed", "deleted environment", "forged error", "invalid diagnostic", "old worker"])("retains uncertain plugin creation for durable cleanup: %s", async (mode) => {

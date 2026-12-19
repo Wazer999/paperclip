@@ -16,11 +16,13 @@
  * half-deleted leases.
  */
 
+import { setTimeout as delay } from "node:timers/promises";
 import type { KubeClients } from "./kube-client.js";
 import { deleteJob, findPodForJob, getJobStatus } from "./job-orchestrator.js";
 import {
   deleteSandboxCr,
   findPodForSandbox,
+  getSandboxCrStatus,
   waitForSandboxReady,
 } from "./sandbox-cr-orchestrator.js";
 
@@ -153,6 +155,7 @@ export interface DestroyLeaseInput {
   namespace: string;
   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
   name: string;
+  uid?: string;
   backend: "sandbox-cr" | "job";
   podName: string | null;
   secretName: string | null;
@@ -170,24 +173,54 @@ export async function destroyLeaseResources(
   input: DestroyLeaseInput,
 ): Promise<void> {
   if (input.backend === "sandbox-cr") {
-    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name));
+    await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name, input.uid));
   } else {
-    await ignoreNotFound(deleteJob(clients, input.namespace, input.name));
+    await ignoreNotFound(deleteJob(clients, input.namespace, input.name, input.uid));
   }
+  const children: Promise<void>[] = [];
   if (input.podName) {
-    await ignoreNotFound(
+    children.push(ignoreNotFound(
       clients.core.deleteNamespacedPod({
         namespace: input.namespace,
         name: input.podName,
       }),
-    );
+    ));
   }
   if (input.secretName) {
-    await ignoreNotFound(
+    children.push(ignoreNotFound(
       clients.core.deleteNamespacedSecret({
         namespace: input.namespace,
         name: input.secretName,
       }),
-    );
+    ));
   }
+  const errors = (await Promise.allSettled(children)).filter((result) => result.status === "rejected");
+  if (errors.length) throw new AggregateError(errors.map(result => result.reason), "Kubernetes lease children could not be deleted");
+}
+
+export async function confirmSandboxDestroyed(
+  clients: KubeClients,
+  namespace: string,
+  name: string,
+  podName: string,
+): Promise<void> {
+  const absent = async (lookup: Promise<unknown>) => {
+    try {
+      await lookup;
+      return false;
+    } catch (error) {
+      if (isKubeNotFoundError(error)) return true;
+      throw error;
+    }
+  };
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    const [sandboxGone, podGone] = await Promise.all([
+      absent(getSandboxCrStatus(clients, namespace, name)),
+      absent(clients.core.readNamespacedPod({ namespace, name: podName })),
+    ]);
+    if (sandboxGone && podGone) return;
+    await delay(500);
+  }
+  throw new Error(`Sandbox ${namespace}/${name} destruction could not be confirmed within 45 seconds`);
 }

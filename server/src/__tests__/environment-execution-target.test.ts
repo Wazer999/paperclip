@@ -281,6 +281,7 @@ describe("resolveEnvironmentExecutionTarget", () => {
       "kimi_local",
       "opencode_local",
       "pi_local",
+      "process",
     ]) {
       mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
         driver: "sandbox",
@@ -314,25 +315,27 @@ describe("resolveEnvironmentExecutionTarget", () => {
     }
   });
 
-  it("returns null for adapters without remote-managed environment support", async () => {
-    for (const driver of ["sandbox", "ssh"] as const) {
-      const target = await resolveEnvironmentExecutionTarget({
-        db: {} as never,
-        companyId: "company-1",
-        adapterType: "process",
-        environment: {
-          id: "env-1",
-          driver,
-          config: { provider: "fake-plugin" },
-        },
-        leaseId: "lease-1",
-        leaseMetadata: {},
-        lease: null,
-        environmentRuntime: null,
-      });
+  it.each([
+    ["http", "sandbox"],
+    ["http", "ssh"],
+    ["process", "ssh"],
+  ] as const)("returns null when the %s adapter does not support %s", async (adapterType, driver) => {
+    const target = await resolveEnvironmentExecutionTarget({
+      db: {} as never,
+      companyId: "company-1",
+      adapterType,
+      environment: {
+        id: "env-1",
+        driver,
+        config: { provider: "fake-plugin" },
+      },
+      leaseId: "lease-1",
+      leaseMetadata: {},
+      lease: null,
+      environmentRuntime: null,
+    });
 
-      expect(target, `driver ${driver}`).toBeNull();
-    }
+    expect(target).toBeNull();
     expect(mockResolveEnvironmentDriverConfigForRuntime).not.toHaveBeenCalled();
   });
 

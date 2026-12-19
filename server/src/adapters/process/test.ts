@@ -4,10 +4,13 @@ import type {
   AdapterEnvironmentTestResult,
 } from "../types.js";
 import {
+  adapterExecutionTargetRemoteCwd,
+  ensureAdapterExecutionTargetCommandResolvable,
+  ensureAdapterExecutionTargetDirectory,
+} from "@paperclipai/adapter-utils/execution-target";
+import {
   asString,
   parseObject,
-  ensureAbsoluteDirectory,
-  ensureCommandResolvable,
   ensurePathInEnv,
 } from "../utils.js";
 
@@ -23,7 +26,8 @@ export async function testEnvironment(
   const checks: AdapterEnvironmentCheck[] = [];
   const config = parseObject(ctx.config);
   const command = asString(config.command, "");
-  const cwd = asString(config.cwd, process.cwd());
+  const target = ctx.executionTarget;
+  const cwd = adapterExecutionTargetRemoteCwd(target, asString(config.cwd, process.cwd()));
 
   if (!command) {
     checks.push({
@@ -41,7 +45,7 @@ export async function testEnvironment(
   }
 
   try {
-    await ensureAbsoluteDirectory(cwd);
+    await ensureAdapterExecutionTargetDirectory("process-probe", target, cwd, { cwd, env: {} });
     checks.push({
       code: "process_cwd_valid",
       level: "info",
@@ -62,9 +66,9 @@ export async function testEnvironment(
     for (const [key, value] of Object.entries(envConfig)) {
       if (typeof value === "string") env[key] = value;
     }
-    const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+    const runtimeEnv = target?.kind === "remote" ? env : ensurePathInEnv({ ...process.env, ...env });
     try {
-      await ensureCommandResolvable(command, cwd, runtimeEnv);
+      await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
       checks.push({
         code: "process_command_resolvable",
         level: "info",

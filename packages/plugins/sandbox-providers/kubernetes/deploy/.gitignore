@@ -1,0 +1,6 @@
+/.env
+/bundle/
+/driver/
+/plugin.js
+/*.config
+/*.log

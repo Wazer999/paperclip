@@ -44,14 +44,16 @@ export function shQuote(segment: string): string {
 export function wrapCommandWithEnv(
   command: string[],
   env: Record<string, string> | undefined | null,
+  cwd?: string,
 ): string[] {
   const entries = Object.entries(env && typeof env === "object" ? env : {}).filter(
     ([key, value]) =>
       typeof value === "string" && key !== "PATH" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key),
   );
-  if (entries.length === 0) return command;
-  const exports = entries.map(([k, v]) => `export ${k}=${shQuote(v)};`).join(" ");
-  return ["/bin/sh", "-c", `${exports} exec ${command.map(shQuote).join(" ")}`];
+  if (entries.length === 0 && !cwd) return command;
+  const exports = entries.map(([k, v]) => `export ${k}=${shQuote(v)}; `).join("");
+  const changeDirectory = cwd ? `cd -- ${shQuote(cwd)} && ` : "";
+  return ["/bin/sh", "-c", `${exports}${changeDirectory}exec ${command.map(shQuote).join(" ")}`];
 }
 
 export async function execInPod(

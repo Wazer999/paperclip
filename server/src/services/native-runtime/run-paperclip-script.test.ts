@@ -1079,32 +1079,47 @@ describe("run_paperclip_script sandbox runtime", () => {
 
       // 2c. Early return keeps the deadline active while draining an admitted call.
       let earlyTimeoutAborted = false;
-      const earlyTimeoutErr = await executePaperclipScript({
-        tools: baseTools(),
-        input: {
-          code: `
-            void paperclip.upsert_record({ recordKey: "slow-detached" });
-            return "early-should-timeout";
-          `,
-          timeoutMs: 1_000,
-        },
-        checkNotStopped: async () => {
-          await new Promise((resolve) => setTimeout(resolve, 40));
-        },
-        dispatchToolCall: async ({ signal }) => {
-          await new Promise<void>((resolve) => {
-            const onAbort = () => {
-              earlyTimeoutAborted = true;
-              resolve();
-            };
-            if (signal.aborted) onAbort();
-            else signal.addEventListener("abort", onAbort, { once: true });
-          });
-          return { ok: true };
-        },
-      }).then(() => null, (err: Error) => err);
-      expect(earlyTimeoutErr?.message).toContain("paperclip_runner_script_timeout");
-      expect(earlyTimeoutAborted).toBe(true);
+      let signalAdmission!: () => void;
+      const admitted = new Promise<void>((resolve) => { signalAdmission = resolve; });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const earlyTimeout = executePaperclipScript({
+          tools: baseTools(),
+          input: {
+            code: `
+              void paperclip.upsert_record({ recordKey: "slow-detached" });
+              return "early-should-timeout";
+            `,
+            timeoutMs: 100,
+          },
+          checkNotStopped: async () => {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          },
+          dispatchToolCall: async ({ signal }) => {
+            await new Promise<void>((resolve) => {
+              const onAbort = () => {
+                earlyTimeoutAborted = true;
+                resolve();
+              };
+              if (signal.aborted) onAbort();
+              else signal.addEventListener("abort", onAbort, { once: true });
+              signalAdmission();
+            });
+            return { ok: true };
+          },
+        }).then(() => null, (err: Error) => err);
+        // The assertion concerns a dispatched call. Stop the test clock
+        // during subprocess startup so runner load cannot consume its budget.
+        await Promise.race([
+          admitted,
+          earlyTimeout.then(() => { throw new Error("Script exited before dispatch"); }),
+        ]);
+        await vi.advanceTimersByTimeAsync(100);
+        expect((await earlyTimeout)?.message).toContain("paperclip_runner_script_timeout");
+        expect(earlyTimeoutAborted).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
 
       // 3. Timeout kills the child, aborts queued calls, and waits for already-started dispatches to settle.
       let startedWrites = 0;

@@ -2,6 +2,9 @@
 
 First-party Paperclip sandbox-provider plugin for Kubernetes.
 
+See the [single-node deployment guide](deploy/README.md) for the opt-in Debian
+profile with user namespaces and quota-backed agent volumes.
+
 **Alpha:** the default backend (`sandbox-cr`) is built on `kubernetes-sigs/agent-sandbox` v1alpha1 — expect breaking changes as that CRD evolves toward Beta. A stable fallback backend (`job`, using `batch/v1` Job) is available for clusters without agent-sandbox installed, but it does NOT support multi-command exec (paperclip-server's adapter-install pattern requires sandbox-cr).
 
 ## Prerequisites

@@ -23,7 +23,7 @@ import { permittedWorkingFolderConfig, setManagedSandboxFloorSettings } from "..
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
 
 const OUTBOUND = ["http", "openclaw_gateway", "hermes_gateway", "cursor_cloud", "headless"];
-const HOST = ["process", "acpx_local", "hermes_local", "unknown_adapter"];
+const HOST_ONLY = ["acpx_local", "hermes_local", "unknown_adapter"];
 const REFUSED = { status: 422, details: { code: "managed_sandbox_requires_remote_execution_target" } };
 
 const ENVIRONMENTS = {
@@ -71,6 +71,11 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
     expect(result.executionTarget).toMatchObject({ kind: "remote", transport: "sandbox" });
   }, 30_000);
 
+  it.each([true, false])("places Process runs in their selected sandbox with managedSandboxOnly=%s", async (managedSandboxOnly) => {
+    const result = await prepare("process", "sandbox", managedSandboxOnly);
+    expect(result.executionTarget).toMatchObject({ kind: "remote", transport: "sandbox" });
+  }, 30_000);
+
   it.each(OUTBOUND.flatMap((adapter) => [[adapter, "sandbox"], [adapter, "computer"]] as const))(
     "still runs %s, which starts no host process, on a managed %s", async (adapter, kind) => {
       expect((await prepare(adapter, kind)).executionTarget).toBeNull();
@@ -95,7 +100,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
         .toMatchObject({ kind: "remote", transport: "sandbox" });
     }, 30_000);
 
-  it.each([...HOST.map((adapter) => [adapter, "sandbox"] as const), ["process", "computer"] as const, ["claude_local", "computer"] as const])(
+  it.each([...HOST_ONLY.map((adapter) => [adapter, "sandbox"] as const), ["process", "computer"] as const, ["claude_local", "computer"] as const])(
     "refuses %s, which would start a host process, on a managed %s", async (adapter, kind) => {
       await expect(prepare(adapter, kind)).rejects.toMatchObject(REFUSED);
     }, 30_000);
@@ -126,7 +131,9 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
       let required = true;
       const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
       try {
-        await expect(prepare("process", "sandbox", true, undefined, restore)).rejects.toMatchObject(REFUSED);
+        const placement = await prepare("process", "sandbox", true, undefined, restore);
+        expect(placement.executionTarget).toMatchObject({ kind: "remote", transport: "sandbox" });
+        expect(existsSync(started)).toBe(false);
         expect(await run()).toMatchObject({ exitCode: 1, errorMessage: "This instance runs agent commands only in the managed sandbox." });
         expect(existsSync(started)).toBe(false);
         required = false;
@@ -134,16 +141,12 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
         expect(existsSync(started), "the same saved values start when the managed sandbox is not required").toBe(true);
       } finally { restoreFloor(); await rm(folder, { recursive: true, force: true }); }
     }, 30_000);
-
-  it("leaves placement alone when the managed sandbox is not required", async () => {
-    expect((await prepare("process", "sandbox", false)).executionTarget).toBeNull();
-  }, 30_000);
 });
 
 describe("adapterStartsNoHostProcess", () => {
   it("covers exactly the shipped adapters that only make outbound calls", () => {
     for (const type of OUTBOUND) expect(adapterStartsNoHostProcess(type), type).toBe(true);
-    for (const type of [...HOST, "claude_local", "codex_local", "paperclip_runner", "opencode_local"]) {
+    for (const type of [...HOST_ONLY, "process", "claude_local", "codex_local", "paperclip_runner", "opencode_local"]) {
       expect(adapterStartsNoHostProcess(type), type).toBe(false);
     }
   });

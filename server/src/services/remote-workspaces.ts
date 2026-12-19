@@ -15,7 +15,7 @@ import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import {
-  adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
+  isEnvironmentDriverSupportedForAdapter, readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
   type EnvironmentLease,
 } from "@paperclipai/shared";
@@ -101,7 +101,7 @@ function sameExportLocation(value: unknown, location: NonNullable<RemoteWorkspac
 }
 
 export function supportsSshRemoteWorkspace(adapterType: string, environmentDriver: string | null | undefined) {
-  return environmentDriver === "ssh" && adapterSupportsRemoteManagedEnvironments(adapterType);
+  return environmentDriver === "ssh" && isEnvironmentDriverSupportedForAdapter(adapterType, "ssh");
 }
 
 export function supportsRemoteWorkspaceExecution(adapterType: string, environmentDriver: string | null | undefined) {

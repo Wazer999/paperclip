@@ -50,9 +50,14 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   // Resolve this before secrets or probes so a default remote environment can
   // never accidentally validate the account on the control-plane host.
   async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, adapterType: string, copilot = false) {
-    if (copilot && (await instanceSettings.getGeneral()).executionMode === "kubernetes") {
+    // Match heartbeat placement while keeping server-side service adapters
+    // that never start a host process on their existing gateway path.
+    if ((await instanceSettings.getGeneral()).executionMode === "kubernetes") {
+      if (adapterStartsNoHostProcess(adapterType)) return null;
       const kubernetes = await environmentsSvc.findKubernetesEnvironment(companyId);
-      if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
+      if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", {
+        code: copilot ? "copilot_environment_unavailable" : "kubernetes_environment_unavailable",
+      });
       return kubernetes.id;
     }
     if (environmentId) return environmentId;
