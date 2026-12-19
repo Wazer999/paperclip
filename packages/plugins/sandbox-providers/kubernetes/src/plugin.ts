@@ -529,8 +529,7 @@ const plugin = definePlugin({
       if (packageStartup && !podName) throw new Error("Ready Kubernetes sandbox has no backing Pod");
     } catch (error) {
       try {
-        await rollbackAcquisition(clients, { namespace, backend: config.backend, egressMode: config.egressMode },
-          jobName, scopedNetworkEgress.allowFqdns.length > 0 || scopedNetworkEgress.allowCidrs.length > 0, ownerUid);
+        await rollbackAcquisition(clients, { namespace, backend: config.backend }, jobName, ownerUid);
       } catch (cleanupError) {
         const cause = error instanceof Error ? error.message : "unknown acquisition failure";
         throw new AggregateError([error, cleanupError],
@@ -774,7 +773,9 @@ const plugin = definePlugin({
       const location = { namespace: deriveTenantNamespace(config, params.companyId), backend: config.backend, egressMode: config.egressMode };
       const clients = makeKubeClients(createKubeConfig(config));
       const verified = await inspectCreation(clients, location, { ...cleanup, runId: cleanup.runId }, cleanup);
-      await rollbackAcquisition(clients, location, verified.providerLeaseId, true, verified.observedProviderLeaseId);
+      if (verified.observedProviderLeaseId) {
+        await rollbackAcquisition(clients, location, verified.providerLeaseId, verified.observedProviderLeaseId);
+      }
       if (location.backend === "sandbox-cr") {
         await confirmSandboxDestroyed(clients, location.namespace, verified.providerLeaseId, verified.providerLeaseId);
       }

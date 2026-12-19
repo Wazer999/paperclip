@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import type { PluginEnvironmentCreationCleanup } from "@paperclipai/plugin-sdk";
 import type { KubeClients } from "./kube-client.js";
 import { destroyLeaseResources, isKubeNotFoundError } from "./lease-lifecycle.js";
-import { deleteScopedNetworkEgressPolicy } from "./scoped-network-egress.js";
 import type { KubernetesProviderConfig } from "./types.js";
 
 type CreationScope = { companyId: string; environmentId: string; runId: string; attemptId: string };
@@ -55,11 +54,10 @@ export async function inspectCreation(
 }
 
 export async function rollbackAcquisition(
-  clients: KubeClients, location: Location, name: string, scopedPolicy: boolean, uid?: string,
+  clients: KubeClients, location: Pick<Location, "namespace" | "backend">, name: string, uid: string,
 ): Promise<void> {
-  const { namespace, backend, egressMode } = location;
-  // Foreground deletion keeps the owner present until its Pods have gone.
-  // Keep the scoped policy in place if terminating the workload failed.
-  await destroyLeaseResources(clients, { namespace, backend, name, uid, podName: null, secretName: `${name}-env` });
-  if (scopedPolicy) await deleteScopedNetworkEgressPolicy(clients, namespace, egressMode, `${name}-egress`);
+  const { namespace, backend } = location;
+  // Kubernetes collects dependents with an owner reference to this UID.
+  // A conflicting Secret or policy with the same name may belong elsewhere.
+  await destroyLeaseResources(clients, { namespace, backend, name, uid, podName: null, secretName: null });
 }

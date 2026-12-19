@@ -61,17 +61,17 @@ describe("self-hosted leases", () => {
   };
   const acquire = plugin.definition.onEnvironmentAcquireLease!;
 
-  it("rolls back a Job and its scoped resources using the claimed identity", async () => {
+  it("rolls back a Job using its claimed UID and leaves dependents to Kubernetes", async () => {
     const deleteJob = vi.fn().mockRejectedValue(notFound());
     const deleteSecret = vi.fn().mockRejectedValue(notFound());
     const deletePolicy = vi.fn().mockRejectedValue(notFound());
     const clients = { batch: { deleteNamespacedJob: deleteJob }, core: { deleteNamespacedSecret: deleteSecret },
       networking: { deleteNamespacedNetworkPolicy: deletePolicy } } as unknown as KubeClients;
-    await rollbackAcquisition(clients, { namespace: "tenant", backend: "job", egressMode: "standard" }, "pc-job", true, "uid-1");
+    await rollbackAcquisition(clients, { namespace: "tenant", backend: "job" }, "pc-job", "uid-1");
     expect(deleteJob).toHaveBeenCalledWith({ name: "pc-job", namespace: "tenant", propagationPolicy: "Foreground",
       body: { preconditions: { uid: "uid-1" }, propagationPolicy: "Foreground" } });
-    expect(deleteSecret).toHaveBeenCalledWith({ name: "pc-job-env", namespace: "tenant" });
-    expect(deletePolicy).toHaveBeenCalledWith({ name: "pc-job-egress", namespace: "tenant" });
+    expect(deleteSecret).not.toHaveBeenCalled();
+    expect(deletePolicy).not.toHaveBeenCalled();
   });
 
   it("uses the immutable creation timestamp to stop admitting runs without shortening the active deadline", async () => {
@@ -99,7 +99,9 @@ describe("self-hosted leases", () => {
 
   it.each(["policy", "secret", "readiness", "APT", "Pod lookup", "rollback"])(
     "rolls back the owned allocation after %s fails", async (stage) => {
-      const error = new Error(`${stage} failed`);
+      const error = ["policy", "secret", "rollback"].includes(stage)
+        ? Object.assign(new Error(`${stage} already exists`), { code: 409 })
+        : new Error(`${stage} failed`);
       const create = vi.fn(async ({ plural }: { plural: string; body: { metadata: { name: string; labels: Record<string, string> } } }) => {
         if (plural === "ciliumnetworkpolicies" && stage === "policy") throw error;
         return { metadata: { uid: "created-uid" } };
@@ -154,6 +156,11 @@ describe("self-hosted leases", () => {
         for (let attempt = 0; attempt < 2; attempt++) {
           await expect(destroy(failed)).resolves.toEqual({ providerLeaseId, state: "destroyed" });
         }
+        expect(remove).toHaveBeenCalledTimes(3);
+        const absent = await inspect(inspection);
+        await expect(destroy({ ...failed, leaseMetadata: { failedCreateCleanup: absent.creationCleanup } }))
+          .resolves.toEqual({ providerLeaseId, state: "destroyed" });
+        expect(remove).toHaveBeenCalledTimes(3);
         readCr.mockResolvedValue(ready);
       } else if (stage === "APT") await expect(acquire(params)).rejects.toThrow("APT package restoration failed");
       else await expect(acquire(params)).rejects.toBe(error);
@@ -161,8 +168,15 @@ describe("self-hosted leases", () => {
       expect(remove).toHaveBeenCalledWith(expect.objectContaining({
         name, plural: "sandboxes", body: { preconditions: { uid: "created-uid" }, propagationPolicy: "Foreground" },
       }));
-      expect(remove).toHaveBeenCalledWith(expect.objectContaining({ name: `${name}-egress`, plural: "ciliumnetworkpolicies" }));
-      expect(removeSecret).toHaveBeenCalledWith(expect.objectContaining({ name: `${name}-env` }));
+      expect(remove.mock.calls.every(([request]) => request.plural === "sandboxes")).toBe(true);
+      expect(removeSecret).not.toHaveBeenCalled();
+      const metadata = expect.objectContaining({ ownerReferences: [expect.objectContaining({ name, uid: "created-uid" })] });
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        plural: "ciliumnetworkpolicies", body: expect.objectContaining({ metadata }),
+      }));
+      if (stage !== "policy") expect(secret).toHaveBeenCalledWith(expect.objectContaining({
+        body: expect.objectContaining({ metadata }),
+      }));
       create.mockResolvedValue({ metadata: { uid: "new-uid" } });
       secret.mockResolvedValue(undefined);
       await expect(acquire({ ...params, creationOperationId: "00000000-0000-4000-8000-000000000004" }))
